@@ -37,7 +37,7 @@
 //! ```
 //!
 //! 第一个参数是当前运行到的位置（NUL 结尾字符串），第二个是宿主传入的数据。
-//! 宿主先通过 [`crate::hook::Hook::register`] 声明支持的位置；模块加载时框架
+//! 宿主先通过 [`Hook::register`] 声明支持的位置；模块加载时框架
 //! 自动读取 `get_all_hook`，只挂载双方都认可的位置。注册的 hook 全名为
 //! `<模块 id>::<函数名>`，因此不同模块提供同名函数也不会冲突。
 //!
@@ -390,7 +390,7 @@ pub fn install_module(path: impl AsRef<Path>) -> Result<DiscoveredModule, Error>
 /// - 白名单 → 直接注册。
 ///
 /// 安装时框架调用模块的 `get_all_hook`，把宿主已通过
-/// [`Hook::register`](crate::hook::Hook::register) 声明支持的位置挂载到运行时；
+/// [`Hook::register`](Hook::register) 声明支持的位置挂载到运行时；
 /// 未支持位置的声明也会保留，供之后注册时追溯挂载。
 /// 安装成功后模块会出现在 [`registered_modules`] 中。
 pub fn install_module_with_policy(
@@ -427,7 +427,7 @@ pub fn auto_register_dir(dir: impl AsRef<Path>) -> std::io::Result<ScanReport> {
 /// - 目录本身不可读时返回 `Err`；
 /// - 单个库加载/元数据/hook/策略异常只记录到 [`ScanReport::skipped`]，
 ///   不影响其它库；
-/// - hook 会自动按位置挂载，之后用 [`Hook::invoke`](crate::hook::Hook::invoke)
+/// - hook 会自动按位置挂载，之后用 [`Hook::invoke`](Hook::invoke)
 ///   按位置调用；模块路径用于安装 / 卸载与诊断。
 pub fn auto_register_dir_with_policy(
     dir: impl AsRef<Path>,
