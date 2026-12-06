@@ -1,7 +1,17 @@
 [package]
-name = "dynaminc_moudle"
+name = "dynamic_module"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+description = "运行时加载动态库插件、校验 hook、管理模块元数据与许可证策略的 Rust 框架"
+license = "GPL-2.0-only"
+repository = "https://github.com/sunyuze21/dynaminc_moudle"
+readme = "README.md"
+keywords = ["plugin", "dynamic-loading", "ffi", "extension"]
+categories = ["development-tools::ffi", "development-tools"]
+# 集成测试依赖 tests/fixtures 下的独立 crate；cargo 不会把嵌套包打进发布包，
+# 因此发布包中的端到端用例会自动跳过，仓库与 CI 中仍会完整运行。
+exclude = [".idea/**", "target/**"]
 
 [dependencies]
 libloading = "0.9.0"

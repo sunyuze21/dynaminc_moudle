@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / stable
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Format example and fixtures
+        shell: bash
+        run: |
+          cargo fmt --manifest-path examples/plugin/Cargo.toml --check
+          cargo fmt --manifest-path tests/fixtures/gpl-plugin/Cargo.toml --check
+          cargo fmt --manifest-path tests/fixtures/second-plugin/Cargo.toml --check
+          cargo fmt --manifest-path tests/fixtures/proprietary-plugin/Cargo.toml --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --all-targets
+
+      - name: Docs
+        run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      - name: Package
+        run: cargo package --allow-dirty --no-verify

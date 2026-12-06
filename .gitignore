@@ -1,2 +1,6 @@
 /target
 /.idea/
+/examples/plugin/target/
+/examples/plugin/Cargo.lock
+/tests/fixtures/*/target/
+/tests/fixtures/*/Cargo.lock
