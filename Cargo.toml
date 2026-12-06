@@ -1,6 +1,6 @@
 [package]
 name = "dynamic_module"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.85"
 description = "运行时加载动态库插件、校验 hook、管理模块元数据与许可证策略的 Rust 框架"
