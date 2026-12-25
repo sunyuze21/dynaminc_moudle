@@ -1,7 +1,7 @@
-//! 第二个集成测试插件，和 gpl fixture 共享 `auth.check` 位置。
+//! 第二个集成测试插件，和 gpl fixture 共用 `auth.check` 位置。
 //!
-//! 用于验证“同一位置多个模块按注册顺序调用，全部通过才算通过”。
-//! 数据指针按 `*mut u8` 解释：`5` 时返回 `5`，其余返回 `0`。
+//! 主要测同一位置多个模块按安装顺序调用，以及 Pass/Fail 不短路。数据指针按
+//! `*mut u8` 解释，值为 `5` 时返回 Fail，其余返回 Pass。
 
 use std::ffi::{CStr, c_char, c_void};
 
@@ -13,15 +13,27 @@ dynamic_module::module_info! {
     description = "second integration fixture",
 }
 
+fn out(status: i32, code: i32, data: &'static [u8]) -> dynamic_module::hook::HookReturnAbi {
+    dynamic_module::hook::HookReturnAbi {
+        status,
+        code,
+        data: data.as_ptr(),
+        data_len: data.len(),
+    }
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn check_second(position: *const c_char, data: *mut c_void) -> i32 {
+pub extern "C" fn check_second(
+    position: *const c_char,
+    data: *mut c_void,
+) -> dynamic_module::hook::HookReturnAbi {
     if position.is_null() {
-        return 10;
+        return out(2, 10, b"bad-position");
     }
     // SAFETY: 宿主传入 NUL 结尾的位置字符串，生命周期覆盖本次调用。
     let position = unsafe { CStr::from_ptr(position) }.to_string_lossy();
     if position.as_ref() != "auth.check" {
-        return 10;
+        return out(2, 10, b"bad-position");
     }
 
     let code = if data.is_null() {
@@ -30,7 +42,11 @@ pub extern "C" fn check_second(position: *const c_char, data: *mut c_void) -> i3
         // SAFETY: 测试与插件约定数据指针指向 u8。
         unsafe { *data.cast::<u8>() }
     };
-    if code == 5 { 5 } else { 0 }
+    if code == 5 {
+        out(1, 5, b"second-fail")
+    } else {
+        out(0, 0, b"second-ok")
+    }
 }
 
 #[unsafe(no_mangle)]

@@ -1,29 +1,25 @@
-//! 动态库 Hook 管理器。
+//! 动态库 hook 管理。
 //!
-//! 设计要点：
-//! - 宿主先通过 [`Hook::register`] 声明自己支持哪些 hook 位置（扩展点）。
-//! - 模块通过导出 `get_all_hook` 上报「位置 -> 具体函数」；模块加载时框架自动
-//!   读取清单，并且只挂载宿主支持的位置。
-//! - 注册的 hook 全名为 `<模块 id>::<函数名>`，避免不同模块提供同名函数时冲突。
-//! - `POSITIONS` 保存「位置 -> 按注册顺序排列的 hook」，调用时先做快照，锁内
-//!   不执行插件代码。
-//! - `LIBS` 保存「库路径 -> 已加载库」，用内部租约在调用期间保活；
-//!   卸载时通过引用计数 / 在途计数等待在途调用结束。
-//! - 路径统一使用 [`Path`] / [`PathBuf`] 作为键，并在所有入口规范化为绝对、
-//!   解析符号链接后的路径，跨平台支持非 UTF-8 路径。
-//! - 严格模式（fail-closed）：位置没有注册 hook、加载途中被注销、加载失败、
-//!   符号缺失都视为拒绝，绝不静默通过。
-//! - 同一位置的 hook 按注册顺序调用；全部返回 0 才算通过，遇到第一个非 0
-//!   立即拒绝并短路。
-//! - 插件函数必须线程安全（同一库可能被并发调用），且不得 panic
-//!   （跨 `extern "C"` 展开在 Rust 1.81+ 会 abort），并遵守 [`HookFn`] 的 ABI。
-//! - `unregister` 是快照语义：已开始的调用仍可能执行被移除的符号。
-//! - `unload_hook` / `unload_hook_blocking` 都在释放全局锁之后才执行
-//!   `dlclose` / `FreeLibrary`，避免在锁内运行插件析构函数。
+//! 宿主用 [`Hook::register`] 声明支持的位置，插件通过 `get_all_hook` 上报
+//! 「位置 -> 函数」。加载时框架读取清单，只挂载宿主支持的位置；hook 全名是
+//! `<模块 id>::<函数名>`。
+//!
+//! 支持位置、hook 表和模块声明由同一把锁保护，注册、撤销、挂载、卸载都在锁内
+//! 一起更新。`LIBS` 存已加载的库，调用时通过租约保活；卸载靠引用计数和在途计数
+//! 等待调用结束，`dlclose` / `FreeLibrary` 在全局锁外执行。
+//!
+//! 路径会统一规范化成绝对路径并解析符号链接，支持非 UTF-8 路径。同一位置的 hook
+//! 按模块安装顺序调用：`Pass` / `Fail` 会继续调后面的 hook，结果交给调用方；
+//! `Fatal` 立刻停下并返回已有结果。没有挂载 hook、加载途中被卸载、加载失败、
+//! 符号缺失或返回值非法都算调用失败，不会静默通过。
+//!
+//! 插件函数必须线程安全，也不能 panic（Rust 1.81+ 跨 `extern "C"` 的 panic 会
+//! abort），并且遵守 [`HookFn`] 的 ABI。已经开始的调用是快照语义，
+//! `unload_hook_blocking` 会等这些调用结束。
 
 use libloading::{Library, Symbol};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CString, c_char, c_void};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -32,67 +28,171 @@ use std::time::{Duration, Instant};
 
 use crate::paths::normalize;
 
+/// 单个 hook 允许返回的最大数据字节数。
+pub const MAX_RETURN_DATA_LEN: usize = 16 * 1024 * 1024;
+
 /// 模块通过 `get_all_hook` 上报的一条 hook 声明。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookDecl {
-    /// 应用挂载点，例如 `"auth.check"`。
+    /// 宿主声明的扩展点位置，比如 `"auth.check"`。
     pub position: String,
-    /// 模块导出的具体函数符号名。
+    /// 模块导出的函数符号名。
     pub function: String,
 }
 
 impl HookDecl {
-    /// 带模块 id 的 hook 全名，例如 `"demo_plugin::check_a"`。
+    /// 带上模块 id 的 hook 全名，比如 `"demo_plugin::check_a"`。
     pub fn qualified_name(&self, module_id: &str) -> String {
         format!("{module_id}::{}", self.function)
+    }
+}
+
+/// hook 返回给框架的状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookStatus {
+    /// 成功，继续调后面的 hook。
+    Pass,
+    /// 失败，但不会短路，继续调后面的 hook。
+    Fail,
+    /// 严重错误，立刻停止，不再调后面的 hook。
+    Fatal,
+}
+
+impl HookStatus {
+    fn from_abi(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Pass),
+            1 => Some(Self::Fail),
+            2 => Some(Self::Fatal),
+            _ => None,
+        }
+    }
+}
+
+/// hook 通过 C ABI 返回的原始结果。
+///
+/// `data` 只要在 hook 返回前有效就行，框架返回后马上复制一份。
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HookReturnAbi {
+    /// `0` = Pass，`1` = Fail，`2` = Fatal。
+    pub status: i32,
+    /// 模块自己定义的诊断码，框架只保存，不影响控制流。
+    pub code: i32,
+    /// 返回数据的指针；`data_len == 0` 时可以是空指针。
+    pub data: *const u8,
+    /// 返回数据的长度（字节）。
+    pub data_len: usize,
+}
+
+/// 单个 hook 的结构化返回值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookOutput {
+    pub status: HookStatus,
+    pub code: i32,
+    /// 框架复制出来的数据，不依赖插件内存。
+    pub data: Vec<u8>,
+}
+
+/// 一次位置调用的完整报告。
+///
+/// `outputs` 是本次调用过的 hook 的哈希表，键为 `<模块 id>::<函数名>`；
+/// `order` 记实际调用顺序；只有 `HookResult::Fatal` 时 `fatal_hook` 才有值。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HookReport {
+    pub outputs: HashMap<String, HookOutput>,
+    pub order: Vec<String>,
+    pub fatal_hook: Option<String>,
+}
+
+impl HookReport {
+    /// 按 hook 全名取返回值。
+    pub fn output(&self, hook: &str) -> Option<&HookOutput> {
+        self.outputs.get(hook)
+    }
+
+    /// 按 hook 全名取返回数据。
+    pub fn data(&self, hook: &str) -> Option<&[u8]> {
+        self.outputs.get(hook).map(|output| output.data.as_slice())
+    }
+
+    /// 按实际调用顺序遍历 `(hook 全名, 返回值)`。
+    pub fn iter_in_order(&self) -> impl Iterator<Item = (&str, &HookOutput)> + '_ {
+        self.order
+            .iter()
+            .filter_map(|name| self.outputs.get(name).map(|output| (name.as_str(), output)))
+    }
+
+    /// 是否有 hook 返回了 `Fail` 或 `Fatal`。
+    pub fn has_failure(&self) -> bool {
+        self.outputs
+            .values()
+            .any(|output| output.status != HookStatus::Pass)
     }
 }
 
 /// 调用结果。
 #[derive(Debug, PartialEq, Eq)]
 pub enum HookResult {
-    /// 该位置的全部 hook 通过。
-    Ok,
-    /// 该位置没有注册任何 hook。严格模式下视为拒绝（fail-closed）。
+    /// 所有 hook 都执行完了。结果里可能有 Pass 也有 Fail，接不接受由调用方决定。
+    Finished(HookReport),
+
+    /// 某个 hook 返回了 `Fatal`，后面的 hook 没再调用；报告里是已经执行过的结果。
+    Fatal(HookReport),
+
+    /// 这个位置没有挂载任何 hook。
     NotRegistered(String),
-    /// 动态库加载失败（路径错误、权限、依赖缺失等）。
+
+    /// 动态库加载失败（路径不对、权限不足、依赖缺失等）。
     LoadFailed(String),
-    /// 符号找不到（函数名写错、未导出、C++ name mangling 等）。
+
+    /// 找不到符号（函数名写错、没有导出、被 C++ name mangling 等）。
     SymbolNotFound(String),
-    /// 某个 hook 返回非 0，拒绝。携带 hook 全名和返回值。
-    Rejected { hook: String, code: i32 },
-    /// 位置字符串本身不合法（例如包含 NUL）。
+
+    /// 位置字符串本身不合法，比如里面有 NUL。
     InvalidPosition(String),
+
+    /// 插件返回值不符合 ABI（状态值非法、空数据指针、数据超限等）。
+    InvalidReturn { hook: String, message: String },
 }
 
 impl fmt::Display for HookResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            HookResult::Ok => write!(f, "校验通过"),
+            HookResult::Finished(report) => {
+                write!(f, "调用完成，共执行 {} 个 hook", report.order.len())
+            }
+            HookResult::Fatal(report) => {
+                let hook = report.fatal_hook.as_deref().unwrap_or("<unknown>");
+                write!(
+                    f,
+                    "hook '{hook}' 返回严重错误，已停止后续调用（此前共执行 {} 个 hook）",
+                    report.order.len()
+                )
+            }
             HookResult::NotRegistered(position) => {
                 write!(f, "位置未注册任何 hook: {position}")
             }
             HookResult::LoadFailed(message) => write!(f, "动态库加载失败: {message}"),
             HookResult::SymbolNotFound(name) => write!(f, "hook 符号不存在: '{name}'"),
-            HookResult::Rejected { hook, code } => {
-                write!(f, "hook '{hook}' 拒绝，code={code}")
-            }
             HookResult::InvalidPosition(position) => {
                 write!(f, "非法的 hook 位置: {position:?}")
+            }
+            HookResult::InvalidReturn { hook, message } => {
+                write!(f, "hook '{hook}' 返回值非法: {message}")
             }
         }
     }
 }
 
-/// 卸载结果，区分“物理已卸载”和“逻辑已卸载但物理延后”。
+/// 卸载结果。逻辑卸载和物理卸载可能不是同一时间完成。
 #[derive(Debug, PartialEq, Eq)]
 pub enum UnloadResult {
-    /// 物理卸载已完成：调用返回时库已 dlclose / FreeLibrary（或本来就没加载过）。
+    /// 物理卸载已经完成：返回时库已经 dlclose / FreeLibrary（或者本来就没加载过）。
     Unloaded(usize),
-    /// 逻辑卸载已完成（不再有新调用），但仍有引用处于释放过程中，
-    /// 物理卸载由最后一个引用完成。
+    /// 逻辑卸载完成了，不会再有新调用，但还有引用没释放完，库由最后一个引用释放。
     Deferred(usize),
-    /// 等待在途调用结束超时。逻辑卸载已完成，物理卸载延后。
+    /// 等待在途调用超时了。逻辑卸载已经完成，物理卸载推后。
     TimedOut(usize),
 }
 
@@ -112,72 +212,93 @@ impl fmt::Display for UnloadResult {
     }
 }
 
-/// 已注册到某个位置下的 hook。
+/// 已经挂到某个位置下的 hook。
 #[derive(Debug, Clone)]
 struct RegisteredHook {
     /// `<模块 id>::<函数名>`
     name: String,
-    /// 模块导出的函数符号名。
+    /// 模块导出的函数名。
     function: String,
     /// 模块动态库路径。
     path: PathBuf,
 }
 
-// hook 位置 -> 多个已注册 hook。Vec 保持注册顺序。
-static POSITIONS: OnceLock<Mutex<BTreeMap<String, Vec<RegisteredHook>>>> = OnceLock::new();
-// 模块路径 -> 已加载库。调用期间由租约持有一份 Arc 保活。
-static LIBS: OnceLock<Mutex<HashMap<PathBuf, Arc<LoadedLib>>>> = OnceLock::new();
-// 宿主声明支持的位置，保持声明顺序。
-static SUPPORTED_POSITIONS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-// 当前仍有 hook 注册的模块路径，用于加载前的双检。
-static ACTIVE_PATHS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
-// 模块路径 -> 该模块上报的完整 hook 声明。
-// 即使某些位置当前不被支持，也保留声明，供之后 `register` 追溯挂载。
-static MODULE_DECLARATIONS: OnceLock<Mutex<BTreeMap<PathBuf, ModuleDeclaration>>> = OnceLock::new();
-
-/// 一个模块上报的、尚未按宿主支持位置过滤的完整声明。
+/// 一个模块上报的完整声明，还没按宿主支持的位置过滤。
 #[derive(Debug, Clone)]
 struct ModuleDeclaration {
     module_id: String,
     hooks: Vec<HookDecl>,
+    /// 安装顺序号，后注册位置补挂时还要按这个顺序排。
+    order: u64,
 }
 
-fn positions() -> &'static Mutex<BTreeMap<String, Vec<RegisteredHook>>> {
-    POSITIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
+/// 由同一把锁保护的 hook 注册状态。
+#[derive(Debug, Default)]
+struct HookState {
+    /// 宿主声明支持的位置，保持声明顺序。
+    supported: Vec<String>,
+    /// 位置 -> 该位置下已注册的 hook。Vec 保持调用顺序。
+    positions: BTreeMap<String, Vec<RegisteredHook>>,
+    /// 模块路径 -> 模块上报的完整 hook 声明。
+    declarations: BTreeMap<PathBuf, ModuleDeclaration>,
+    next_order: u64,
 }
+
+impl HookState {
+    /// 这个路径下是否还挂着 hook。直接看 `positions`，不另外维护一份容易失同步的
+    /// active 集合。
+    fn is_path_active(&self, path: &Path) -> bool {
+        self.positions
+            .values()
+            .any(|hooks| hooks.iter().any(|hook| hook.path == path))
+    }
+}
+
+// hook 注册状态锁。
+static STATE: OnceLock<Mutex<HookState>> = OnceLock::new();
+// 模块路径 -> 已加载的库。调用期间靠租约里的 Arc 保活。
+static LIBS: OnceLock<Mutex<HashMap<PathBuf, Arc<LoadedLib>>>> = OnceLock::new();
+// 跨 hook / discover 的生命周期锁。锁内只改状态，不调插件代码也不等待。
+static LIFECYCLE: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn state() -> MutexGuard<'static, HookState> {
+    lock(STATE.get_or_init(|| Mutex::new(HookState::default())))
+}
+
 fn libs() -> &'static Mutex<HashMap<PathBuf, Arc<LoadedLib>>> {
     LIBS.get_or_init(|| Mutex::new(HashMap::new()))
 }
-fn supported_positions_store() -> &'static Mutex<Vec<String>> {
-    SUPPORTED_POSITIONS.get_or_init(|| Mutex::new(Vec::new()))
-}
-fn active_paths() -> &'static Mutex<BTreeSet<PathBuf>> {
-    ACTIVE_PATHS.get_or_init(|| Mutex::new(BTreeSet::new()))
-}
-fn module_declarations() -> &'static Mutex<BTreeMap<PathBuf, ModuleDeclaration>> {
-    MODULE_DECLARATIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
+
+fn lifecycle_mutex() -> &'static Mutex<()> {
+    LIFECYCLE.get_or_init(|| Mutex::new(()))
 }
 
-/// 取锁并在中毒时恢复，避免一个持锁线程 panic 后全局连锁 panic。
+/// 获取生命周期锁。discover 的安装和卸载也用它来保证跨层状态一起更新。
+pub(crate) fn lifecycle_guard() -> MutexGuard<'static, ()> {
+    lock(lifecycle_mutex())
+}
+
+/// 取锁。锁中毒了也继续用里面的数据，免得一个线程 panic 后全都跟着 panic。
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// 已加载的库及其在途调用计数。
+/// 已加载的库和在途调用计数。
 struct LoadedLib {
     lib: Library,
-    /// 当前正在执行该库的调用数；归零时通知 `idle`。
+    /// 当前正在执行这个库的调用数，归零时通知 `idle`。
     in_flight: Mutex<usize>,
-    /// 供硬卸载等待在途调用归零。
+    /// 硬卸载在这里等调用数归零。
     idle: Condvar,
 }
 
-/// 在途调用凭据：持有库，drop 时减少在途计数并在归零时唤醒等待者。
+/// 一次在途调用的凭据，持有库的引用；drop 时把在途计数减一，归零就唤醒等待的
+/// 线程。
 ///
-/// 构造（`new`）必须在持有 `LIBS` 锁时进行，这样“从缓存取库”与“计入在途”
-/// 相对 `unload_hook_blocking` 的 “从 LIBS 移除” 是原子的，不会漏记在途调用。
+/// 构造必须在持有 `LIBS` 锁时进行，这样“从缓存取库并计入在途”相对于
+/// `unload_hook_blocking` 里“从 `LIBS` 移除”是原子的，不会漏记调用。
 struct LibLease {
     entry: Arc<LoadedLib>,
 }
@@ -237,315 +358,48 @@ fn is_active_on_current_thread(path: &Path) -> bool {
     ACTIVE_HOOK_PATHS.with(|p| p.borrow().iter().any(|x| x == path))
 }
 
-/// 插件 hook 函数统一签名：
-/// `(当前运行到的位置, 宿主传入的数据指针) -> i32`，`0` 通过、非 `0` 拒绝。
+/// 插件 hook 函数签名：`(当前位置, 宿主数据指针) -> HookReturnAbi`。
 ///
-/// 位置是以 NUL 结尾的 C 字符串，生命周期覆盖本次调用；数据布局由宿主与插件
-/// 共同约定。跨平台约定：插件必须导出 C ABI 符号（C 用 `extern "C"` +
-/// `__declspec(dllexport)` / 默认可见；Rust 用 `#[unsafe(no_mangle)] pub extern "C"`）。
-pub type HookFn = unsafe extern "C" fn(position: *const c_char, data: *mut c_void) -> i32;
+/// 位置是以 NUL 结尾的 C 字符串，在本次调用期间有效；数据怎么解析由宿主和插件
+/// 自己约定。插件必须导出 C ABI 符号：C 用 `extern "C"` 加
+/// `__declspec(dllexport)` 或默认可见；Rust 用
+/// `#[unsafe(no_mangle)] pub extern "C"`。
+pub type HookFn = unsafe extern "C" fn(position: *const c_char, data: *mut c_void) -> HookReturnAbi;
 
-/// 动态库 hook 管理器（无实例状态，全部为关联函数）。
-#[derive(Debug)]
-pub struct Hook;
+/// 逻辑卸载后的收尾凭据。拿到它时调用方已经放掉了全局锁，可以安全地 drop 库或
+/// 等还在跑的调用结束。
+pub(crate) struct UnloadToken {
+    key: PathBuf,
+    removed: usize,
+    entry: Option<Arc<LoadedLib>>,
+}
 
-impl Hook {
-    /// 声明本应用支持的一个 hook 位置（扩展点）。
-    ///
-    /// 重复声明幂等，返回是否为本次新增。
-    ///
-    /// 如果模块在此前已经加载，本调用会立即扫描其 `get_all_hook` 声明，
-    /// 把该位置下的 hook 追溯挂载进 hook 表。因此注册顺序不受加载顺序限制。
-    ///
-    /// 空字符串、包含 `:` 或 NUL 的位置会被拒绝并返回 `false`。
-    pub fn register(position: &str) -> bool {
-        if position.is_empty() || position.contains(':') || position.bytes().any(|b| b == 0) {
-            return false;
-        }
-        {
-            let mut supported = lock(supported_positions_store());
-            if supported.iter().any(|p| p == position) {
-                return false;
-            }
-            supported.push(position.to_string());
-        }
-
-        // 追溯挂载：持有 MODULE_DECLARATIONS 锁完成声明读取与 hook 表更新，
-        // 避免与并发的模块卸载交错。
-        // 锁顺序：MODULE_DECLARATIONS -> POSITIONS -> ACTIVE_PATHS。
-        let declarations = lock(module_declarations());
-
-        let mut touched = BTreeSet::new();
-        {
-            let mut registered = lock(positions());
-            for (path, decl) in declarations.iter() {
-                for hook in &decl.hooks {
-                    if hook.position != position {
-                        continue;
-                    }
-                    let name = hook.qualified_name(&decl.module_id);
-                    let list = registered.entry(position.to_string()).or_default();
-                    if list
-                        .iter()
-                        .any(|item| item.name == name && item.path == *path)
-                    {
-                        continue;
-                    }
-                    list.push(RegisteredHook {
-                        name,
-                        function: hook.function.clone(),
-                        path: path.clone(),
-                    });
-                    touched.insert(path.clone());
-                }
-            }
-        }
-        drop(declarations);
-
-        if !touched.is_empty() {
-            let mut active = lock(active_paths());
-            for path in touched {
-                active.insert(path);
-            }
-        }
-        true
-    }
-
-    /// 撤销一个宿主支持声明，并从 hook 表移除该位置下的全部 hook。
-    ///
-    /// 返回是否实际移除了支持声明或 hook 表条目。模块声明会保留，之后再次
-    /// [`Hook::register`] 可以重新挂载。
-    pub fn unregister(position: &str) -> bool {
-        let removed_support = {
-            let mut supported = lock(supported_positions_store());
-            let before = supported.len();
-            supported.retain(|p| p != position);
-            supported.len() != before
-        };
-
-        let removed_hooks = {
-            // 锁顺序：POSITIONS -> ACTIVE_PATHS。其它路径不会反向获取。
-            let mut registered = lock(positions());
-            let removed = registered.remove(position).is_some();
-            if removed {
-                let active: BTreeSet<PathBuf> = registered
-                    .values()
-                    .flat_map(|hooks| hooks.iter().map(|hook| hook.path.clone()))
-                    .collect();
-                *lock(active_paths()) = active;
-            }
-            removed
-        };
-
-        removed_support || removed_hooks
-    }
-
-    /// 当前宿主声明支持的位置（保持声明顺序）。
-    pub fn supported_positions() -> Vec<String> {
-        lock(supported_positions_store()).clone()
-    }
-
-    /// 是否已声明支持某个位置。
-    pub fn is_position_supported(position: &str) -> bool {
-        lock(supported_positions_store())
-            .iter()
-            .any(|p| p == position)
-    }
-
-    /// 清空宿主支持的位置声明，并同步清空 hook 表。
-    ///
-    /// 模块声明与已加载的库会保留；之后重新 [`Hook::register`] 可以再次挂载。
-    pub fn clear_supported_positions() {
-        lock(supported_positions_store()).clear();
-        // 锁顺序：MODULE_DECLARATIONS -> POSITIONS -> ACTIVE_PATHS。
-        // 只清 hook 表，不清模块声明，之后重新 register 仍可恢复。
-        let _declarations = lock(module_declarations());
-        lock(positions()).clear();
-        lock(active_paths()).clear();
-    }
-
-    /// 模块加载时登记完整声明，并挂载宿主当前支持的位置。
-    ///
-    /// 未支持位置的声明也会被保留，供之后 [`Hook::register`] 追溯挂载。
-    /// 同一路径重复登记会替换旧声明，并先清掉该路径已挂载的 hook。
-    /// 注册的 hook 全名为 `<module_id>::<function>`。
-    /// 返回本次新增的 hook 数。
-    pub(crate) fn register_module(
-        module_path: &Path,
-        module_id: &str,
-        hooks: &[HookDecl],
-    ) -> usize {
-        if module_id.is_empty() {
-            return 0;
-        }
-        let key = normalize(module_path);
-
-        // 锁顺序：MODULE_DECLARATIONS -> POSITIONS -> ACTIVE_PATHS。
-        let mut declarations = lock(module_declarations());
-        declarations.insert(
-            key.clone(),
-            ModuleDeclaration {
-                module_id: module_id.to_string(),
-                hooks: hooks.to_vec(),
-            },
-        );
-
-        // 重新登记 / 重装时先移除旧 hook，避免残留。
-        remove_module_hooks(&key);
-        lock(active_paths()).remove(&key);
-
-        let attached = Self::attach_declaration(&key, module_id, hooks);
-        drop(declarations);
-        attached
-    }
-
-    /// 把一份模块声明中、宿主当前支持的位置挂载进 hook 表。
-    fn attach_declaration(key: &Path, module_id: &str, hooks: &[HookDecl]) -> usize {
-        let supported = Self::supported_positions();
-        let mut registered = lock(positions());
-        let mut attached = 0;
-
-        for decl in hooks {
-            if decl.position.is_empty() || decl.function.is_empty() {
-                continue;
-            }
-            if !supported.iter().any(|p| p == &decl.position) {
-                continue;
-            }
-            let name = decl.qualified_name(module_id);
-            let list = registered.entry(decl.position.clone()).or_default();
-            if list
-                .iter()
-                .any(|hook| hook.name == name && hook.path == key)
-            {
-                continue;
-            }
-            list.push(RegisteredHook {
-                name,
-                function: decl.function.clone(),
-                path: key.to_path_buf(),
-            });
-            attached += 1;
-        }
-        drop(registered);
-
-        if attached > 0 {
-            lock(active_paths()).insert(key.to_path_buf());
-        }
-        attached
-    }
-
-    /// 按位置调用所有已注册 hook。
-    ///
-    /// 同一位置的 hook 按注册顺序执行；全部返回 `0` 才算通过，遇到第一个
-    /// 非 `0` 立即返回 [`HookResult::Rejected`]。
-    #[must_use = "必须检查 hook 校验结果"]
-    pub fn invoke<T>(position: &str, data: &mut T) -> HookResult {
-        // SAFETY: `data` 在本次调用期间有效；布局约定由调用方与插件共同保证。
-        unsafe { Self::invoke_raw(position, data as *mut T as *mut c_void) }
-    }
-
-    /// 裸指针入口：调用方自行保证指针有效性与布局约定。
-    ///
-    /// # Safety
-    ///
-    /// - `data` 必须指向一个对该 ABI 约定有效的对象，且在本次调用期间保持有效；
-    /// - `data` 的布局 / 对齐必须与注册的插件所期望的一致；
-    /// - 插件函数不得 panic（Rust 1.81+ 跨 `extern "C"` 的 panic 会 abort）。
-    #[must_use = "必须检查 hook 校验结果"]
-    pub unsafe fn invoke_raw(position: &str, data: *mut c_void) -> HookResult {
-        // 1) 快照该位置下的 hook，锁立即释放，避免持锁调用外部代码。
-        let hooks = Self::snapshot_position(position);
-        if hooks.is_empty() {
-            // 严格模式：没有 hook 意味着无法完成校验，拒绝而非放行。
-            return HookResult::NotRegistered(position.to_string());
-        }
-
-        // 2) 把位置转成 C 字符串，作为 hook 的第一个参数。
-        let c_position = match CString::new(position) {
-            Ok(value) => value,
-            Err(_) => return HookResult::InvalidPosition(position.to_string()),
-        };
-
-        // 3) 逐个模块调用。租约持有期间库不会被物理卸载。
-        for hook in &hooks {
-            let lease = match Self::acquire_lib(&hook.path) {
-                Ok(Some(lease)) => lease,
-                // 加载途中该模块已被注销：严格模式下拒绝。
-                Ok(None) => return HookResult::NotRegistered(position.to_string()),
-                Err(error) => return HookResult::LoadFailed(error),
-            };
-
-            // 标记当前线程正在执行该模块，供插件内自卸载检测。
-            let _active = ActiveGuard::enter(&hook.path);
-
-            let sym: Symbol<HookFn> = match unsafe { lease.lib().get(hook.function.as_bytes()) } {
-                Ok(symbol) => symbol,
-                Err(_) => return HookResult::SymbolNotFound(hook.name.clone()),
-            };
-            // SAFETY: 位置字符串与数据指针在本次调用期间有效；插件按约定解释布局。
-            let ret = unsafe { sym(c_position.as_ptr(), data) };
-            if ret != 0 {
-                return HookResult::Rejected {
-                    hook: hook.name.clone(),
-                    code: ret,
-                };
-            }
-        }
-        HookResult::Ok
-    }
-
-    /// 软卸载一个模块的全部 hook：移除模块声明、hook 表条目和库引用。
-    ///
-    /// 不打断在途调用，库延后到最后一个租约释放才 drop。返回被移除的 hook 数量。
-    #[must_use]
-    pub fn unload_hook(hook_path: impl AsRef<Path>) -> usize {
-        let key = normalize(hook_path.as_ref());
-        // 锁顺序：MODULE_DECLARATIONS -> POSITIONS -> ACTIVE_PATHS。
-        // 先删模块声明，之后即使重新 register 位置也不会把它挂回来。
-        let mut declarations = lock(module_declarations());
-        declarations.remove(&key);
-        // 再从各位置摘掉 hook：新调用快照返回空，直接 NotRegistered，不会再触发加载。
-        let removed = remove_module_hooks(&key);
-        lock(active_paths()).remove(&key);
-        drop(declarations);
-        // 再删 LIBS。若这是最后一个引用，Library 在此 drop（dlclose / FreeLibrary）；
-        // 在途调用持有的租约让 drop 延后。注意：必须让 Library 在锁外 drop，
-        // 否则插件析构函数会在持有全局 LIBS 锁时运行。
-        let lib = { lock(libs()).remove(&key) };
-        drop(lib);
+impl UnloadToken {
+    /// 软卸载收尾：直接释放库引用，还在跑的调用会让物理卸载往后拖。
+    pub(crate) fn finish_soft(self) -> usize {
+        let UnloadToken { removed, entry, .. } = self;
+        drop(entry);
         removed
     }
 
-    /// 硬卸载：先逻辑卸载（阻止新调用），再等待在途调用结束。
-    /// 返回 UnloadResult 明确区分“物理已卸载”和“延后卸载”。
-    #[must_use]
-    pub fn unload_hook_blocking(hook_path: impl AsRef<Path>, timeout_ms: u64) -> UnloadResult {
-        let key = normalize(hook_path.as_ref());
-
-        // 1) 先删模块声明并摘掉 hook，阻止新调用。
-        //    锁顺序：MODULE_DECLARATIONS -> POSITIONS -> ACTIVE_PATHS。
-        let mut declarations = lock(module_declarations());
-        declarations.remove(&key);
-        let removed = remove_module_hooks(&key);
-        lock(active_paths()).remove(&key);
-        drop(declarations);
-
-        // 2) 取出 map 里那份 Arc。此后 map 不再持有该库。
-        let entry = { lock(libs()).remove(&key) };
-        let entry = match entry {
-            Some(entry) => entry,
-            None => return UnloadResult::Unloaded(removed), // 本来就没加载
+    /// 硬卸载收尾：等在途调用结束后再释放库引用。
+    pub(crate) fn wait(self, timeout_ms: u64) -> UnloadResult {
+        let UnloadToken {
+            key,
+            removed,
+            entry,
+        } = self;
+        let Some(entry) = entry else {
+            return UnloadResult::Unloaded(removed);
         };
 
-        // 3) 插件在自己的回调里对同一模块做阻塞卸载：逻辑卸载已完成，
-        //    但当前帧仍持有租约，物理卸载只能延后，直接返回 Deferred 避免自等超时。
+        // 插件在自己的回调里对同一模块做阻塞卸载：逻辑卸载已完成，
+        // 但当前帧仍持有租约，物理卸载只能延后，直接返回 Deferred 避免自等超时。
         if is_active_on_current_thread(&key) {
+            drop(entry);
             return UnloadResult::Deferred(removed);
         }
 
-        // 4) 等待在途调用归零。归零后不会再有新的在途调用：
-        //    ACTIVE_PATHS 中已无该路径，acquire_lib 缓存未命中时会双检并取消。
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(timeout_ms))
             .unwrap_or_else(Instant::now);
@@ -566,9 +420,8 @@ impl Hook {
         }
         drop(in_flight);
 
-        // 5) 在途计数已归零，不会再有插件代码执行。若仍有其他 Arc 引用，
-        //    说明某个租约正处于 drop 流程中，物理释放会在其完成时发生。
-        //    这里不再自旋等待，避免把“即将释放”误报为超时。
+        // 在途计数已归零，不会再有插件代码执行。若仍有其他 Arc 引用，
+        // 说明某个租约正处于 drop 流程中，物理释放会在其完成时发生。
         let physically_unloaded = Arc::strong_count(&entry) == 1;
         drop(entry);
 
@@ -578,17 +431,293 @@ impl Hook {
             UnloadResult::Deferred(removed)
         }
     }
+}
 
-    /// 获取或加载库，返回带在途计数的租约。
+/// 动态库 hook 管理器。没有实例状态，方法都是关联函数。
+#[derive(Debug)]
+pub struct Hook;
+
+impl Hook {
+    /// 声明宿主支持的一个 hook 位置。
     ///
-    /// 返回 `Ok(None)` 表示调用期间该模块已被注销：严格模式下调用方应拒绝本次调用。
-    /// 这消除了“已拿到位置快照、卸载却已返回后仍重新加载并调用”的竞态，
-    /// 使 [`Hook::unload_hook_blocking`] 的等待语义成立。
+    /// 重复声明不会报错，返回值表示这次是不是新增的。
     ///
-    /// 并发说明：租约的构造与 `LIBS` 查询/插入都在 `LIBS` 锁内完成，
-    /// 与卸载的“从 LIBS 移除”互斥，因此不会漏记在途调用。
+    /// 如果之前已经有模块加载过，会马上扫一遍它们的 `get_all_hook` 声明，按安装
+    /// 顺序把这个位置下的 hook 补挂到 hook 表。
+    ///
+    /// 空字符串、带 `:` 或 NUL 的位置不合法，直接返回 `false`。
+    pub fn register(position: &str) -> bool {
+        if position.is_empty() || position.contains(':') || position.bytes().any(|b| b == 0) {
+            return false;
+        }
+
+        let mut state = state();
+        if state.supported.iter().any(|p| p == position) {
+            return false;
+        }
+        state.supported.push(position.to_string());
+
+        // 补挂要按模块安装顺序，不能按 BTreeMap 的路径字典序。
+        let mut pending: Vec<(u64, RegisteredHook)> = Vec::new();
+        for (path, declaration) in &state.declarations {
+            for hook in &declaration.hooks {
+                if hook.position != position {
+                    continue;
+                }
+                pending.push((
+                    declaration.order,
+                    RegisteredHook {
+                        name: hook.qualified_name(&declaration.module_id),
+                        function: hook.function.clone(),
+                        path: path.clone(),
+                    },
+                ));
+            }
+        }
+        pending.sort_by_key(|(order, _)| *order);
+
+        if !pending.is_empty() {
+            let list = state.positions.entry(position.to_string()).or_default();
+            for (_, hook) in pending {
+                if list
+                    .iter()
+                    .any(|item| item.name == hook.name && item.path == hook.path)
+                {
+                    continue;
+                }
+                list.push(hook);
+            }
+        }
+        true
+    }
+
+    /// 撤销一个位置声明，并把这个位置下的 hook 从 hook 表里删掉。
+    ///
+    /// 模块声明还会保留，之后再调用 [`Hook::register`] 还能重新挂上。返回值表示
+    /// 有没有实际删掉位置声明或 hook。
+    pub fn unregister(position: &str) -> bool {
+        let mut state = state();
+        let before = state.supported.len();
+        state.supported.retain(|p| p != position);
+        let removed_support = state.supported.len() != before;
+        let removed_hooks = state.positions.remove(position).is_some();
+        removed_support || removed_hooks
+    }
+
+    /// 当前宿主支持的位置，按声明顺序。
+    pub fn supported_positions() -> Vec<String> {
+        state().supported.clone()
+    }
+
+    /// 某个位置是否已被声明支持。
+    pub fn is_position_supported(position: &str) -> bool {
+        state().supported.iter().any(|p| p == position)
+    }
+
+    /// 清空支持的位置，同时清空 hook 表。
+    ///
+    /// 模块声明和已加载的库会留着，之后重新 [`Hook::register`] 还能挂载。
+    pub fn clear_supported_positions() {
+        let mut state = state();
+        state.supported.clear();
+        state.positions.clear();
+    }
+
+    /// 模块加载时登记完整声明，并挂上宿主当前支持的位置。
+    ///
+    /// 不支持的位置也会先留着，之后 [`Hook::register`] 时再补挂。同一路径重复登记
+    /// 会替换旧声明，并先清掉这个路径原来挂的 hook。不同路径用了同一个模块 id 时
+    /// 返回已有的模块路径。hook 全名是 `<module_id>::<function>`，返回本次新挂上
+    /// 的 hook 数。
+    pub(crate) fn register_module(
+        module_path: &Path,
+        module_id: &str,
+        hooks: &[HookDecl],
+    ) -> Result<usize, PathBuf> {
+        if module_id.is_empty() {
+            return Ok(0);
+        }
+        let key = normalize(module_path);
+
+        let mut state = state();
+        // 模块 id 在同一宿主进程内必须唯一（同一路径重装允许覆盖）。
+        if let Some(existing) = state
+            .declarations
+            .iter()
+            .find(|(path, declaration)| *path != &key && declaration.module_id == module_id)
+            .map(|(path, _)| path.clone())
+        {
+            return Err(existing);
+        }
+
+        // 重新登记 / 重装时先移除旧 hook，避免残留。
+        remove_module_hooks_from_state(&mut state, &key);
+
+        let order = state.next_order;
+        state.next_order += 1;
+        state.declarations.insert(
+            key.clone(),
+            ModuleDeclaration {
+                module_id: module_id.to_string(),
+                hooks: hooks.to_vec(),
+                order,
+            },
+        );
+
+        let supported = state.supported.clone();
+        let mut attached = 0;
+        for decl in hooks {
+            if decl.position.is_empty() || decl.function.is_empty() {
+                continue;
+            }
+            if !supported.iter().any(|p| p == &decl.position) {
+                continue;
+            }
+            let name = decl.qualified_name(module_id);
+            let list = state.positions.entry(decl.position.clone()).or_default();
+            if list
+                .iter()
+                .any(|hook| hook.name == name && hook.path == key)
+            {
+                continue;
+            }
+            list.push(RegisteredHook {
+                name,
+                function: decl.function.clone(),
+                path: key.clone(),
+            });
+            attached += 1;
+        }
+        Ok(attached)
+    }
+
+    /// 按位置调用这个位置下的所有 hook。
+    ///
+    /// `Pass` / `Fail` 都会继续调后面的 hook，所有结果放到
+    /// [`HookResult::Finished`] 里返回；遇到 `Fatal` 立刻停止并返回
+    /// [`HookResult::Fatal`]。
+    #[must_use = "必须检查 hook 调用结果"]
+    pub fn invoke<T>(position: &str, data: &mut T) -> HookResult {
+        // SAFETY: `data` 在调用期间有效，内存在布局上兼容与否由调用方和插件约定。
+        unsafe { Self::invoke_raw(position, data as *mut T as *mut c_void) }
+    }
+
+    /// 裸指针入口，指针能不能用、布局对不对由调用方保证。
+    ///
+    /// # Safety
+    ///
+    /// - `data` 必须指向符合这个 ABI 的对象，并且在调用期间一直有效；
+    /// - `data` 的布局和对齐要和插件期望的一致；
+    /// - 插件函数不能 panic（Rust 1.81+ 跨 `extern "C"` panic 会 abort）。
+    #[must_use = "必须检查 hook 调用结果"]
+    pub unsafe fn invoke_raw(position: &str, data: *mut c_void) -> HookResult {
+        // 先检查位置本身，再查有没有注册，这样 InvalidPosition 才能返回出去。
+        let c_position = match CString::new(position) {
+            Ok(value) => value,
+            Err(_) => return HookResult::InvalidPosition(position.to_string()),
+        };
+
+        // 先拷一份该位置的 hook 快照，锁马上放掉，后面不持锁调插件。
+        let hooks = Self::snapshot_position(position);
+        if hooks.is_empty() {
+            return HookResult::NotRegistered(position.to_string());
+        }
+
+        let mut report = HookReport::default();
+
+        // 逐个调用，租约还在的时候库不会被物理卸载。
+        for hook in &hooks {
+            let lease = match Self::acquire_lib(&hook.path) {
+                Ok(Some(lease)) => lease,
+                // 加载过程中模块被卸载了，直接按未注册处理。
+                Ok(None) => return HookResult::NotRegistered(position.to_string()),
+                Err(error) => return HookResult::LoadFailed(error),
+            };
+
+            // 标记当前线程正在跑这个模块，插件里阻塞卸载自己时会用到。
+            let _active = ActiveGuard::enter(&hook.path);
+
+            let sym: Symbol<HookFn> = match unsafe { lease.lib().get(hook.function.as_bytes()) } {
+                Ok(symbol) => symbol,
+                Err(_) => return HookResult::SymbolNotFound(hook.name.clone()),
+            };
+            // SAFETY: 位置字符串和数据指针在调用期间有效，数据内容由插件按约定解析。
+            let raw = unsafe { sym(c_position.as_ptr(), data) };
+            let output = match decode_hook_return(raw) {
+                Ok(output) => output,
+                Err(message) => {
+                    return HookResult::InvalidReturn {
+                        hook: hook.name.clone(),
+                        message,
+                    };
+                }
+            };
+            let status = output.status;
+
+            report.order.push(hook.name.clone());
+            report.outputs.insert(hook.name.clone(), output);
+
+            if status == HookStatus::Fatal {
+                report.fatal_hook = Some(hook.name.clone());
+                return HookResult::Fatal(report);
+            }
+        }
+        HookResult::Finished(report)
+    }
+
+    /// 软卸载一个模块的所有 hook：删掉模块声明、hook 表里的条目和库引用。
+    ///
+    /// 不会打断正在跑的调用，库要等最后一个租约释放后才 drop。返回删掉的 hook 数。
+    #[must_use]
+    pub fn unload_hook(hook_path: impl AsRef<Path>) -> usize {
+        let token = {
+            let _lifecycle = lifecycle_guard();
+            Self::logical_unload_locked(hook_path.as_ref())
+        };
+        token.finish_soft()
+    }
+
+    /// 硬卸载：先做逻辑卸载（不再接新调用），再等在途调用结束。
+    /// 返回 [`UnloadResult`]，区分物理已卸载和延后卸载。
+    #[must_use]
+    pub fn unload_hook_blocking(hook_path: impl AsRef<Path>, timeout_ms: u64) -> UnloadResult {
+        let token = {
+            let _lifecycle = lifecycle_guard();
+            Self::logical_unload_locked(hook_path.as_ref())
+        };
+        token.wait(timeout_ms)
+    }
+
+    /// 逻辑卸载：在生命周期锁和状态锁里删掉声明、hook 和库表项。
+    ///
+    /// 调用前必须拿着 [`lifecycle_guard`]，并且返回的 token 不能还在全局锁里就 drop。
+    pub(crate) fn logical_unload_locked(hook_path: &Path) -> UnloadToken {
+        let key = normalize(hook_path);
+        // 锁顺序：LIFECYCLE -> STATE -> (释放) -> LIBS。
+        let removed = {
+            let mut state = state();
+            state.declarations.remove(&key);
+            remove_module_hooks_from_state(&mut state, &key)
+        };
+        // 再删 LIBS；库对象由 token 在锁外 drop。
+        let entry = { lock(libs()).remove(&key) };
+        UnloadToken {
+            key,
+            removed,
+            entry,
+        }
+    }
+
+    /// 获取已加载的库，没加载过就加载，返回带在途计数的租约。
+    ///
+    /// `Ok(None)` 表示调用期间这个模块已经被卸载了，调用方应该按失败处理。有这个
+    /// 检查就不会出现“刚拿到快照、卸载已经返回，却又重新加载并调用”的情况。
+    ///
+    /// 租约的创建和 `LIBS` 的查/插都在 `LIBS` 锁内完成；加载新库后会在 `STATE`
+    /// 锁里再确认一次这个路径是否还挂着 hook。锁顺序是 `LIBS` -> `STATE`，其他
+    /// 地方不会拿着 `STATE` 再取 `LIBS`。
     fn acquire_lib(hook_path: &Path) -> Result<Option<LibLease>, String> {
-        // 先查缓存（短锁）。
+        // 先查缓存，锁拿一下就走。
         {
             let map = lock(libs());
             if let Some(entry) = map.get(hook_path) {
@@ -596,7 +725,7 @@ impl Hook {
             }
         }
 
-        // 缓存未命中：锁外加载，避免持锁加载阻塞其他线程。
+        // 没命中就锁外加载，加载慢的时候别堵着其他线程。
         let new_lib = unsafe { Library::new(hook_path) }
             .map_err(|e| format!("load '{}': {}", hook_path.display(), e))?;
         let entry = Arc::new(LoadedLib {
@@ -605,18 +734,15 @@ impl Hook {
             idle: Condvar::new(),
         });
 
-        // 插入前双检：LIBS 里是否已被别人插入；该路径是否仍有 hook 注册。
+        // 插入前再查一遍：可能已经有别的线程插入了，也要确认路径仍然有效。
         let mut map = lock(libs());
         if let Some(existing) = map.get(hook_path) {
             return Ok(Some(LibLease::new(Arc::clone(existing))));
         }
-        // 双检 ACTIVE_PATHS：若卸载已发生，丢弃自己加载的库，取消本次调用。
-        // 注意锁顺序：这里持 LIBS 锁去拿 ACTIVE_PATHS 锁。unload_hook /
-        // unload_hook_blocking 先摘 hook、再清 ACTIVE_PATHS、最后才动 LIBS，
-        // 且不同时持有这些锁，不会成环。
+        // 再看一眼 STATE，如果期间被卸载了就丢掉刚加载的库。
         {
-            let active = lock(active_paths());
-            if !active.contains(hook_path) {
+            let state = state();
+            if !state.is_path_active(hook_path) {
                 return Ok(None);
             }
         }
@@ -626,12 +752,13 @@ impl Hook {
     }
 
     fn snapshot_position(position: &str) -> Vec<RegisteredHook> {
-        lock(positions()).get(position).cloned().unwrap_or_default()
+        state().positions.get(position).cloned().unwrap_or_default()
     }
 
     /// 诊断用：按位置排序列出每个位置下已注册的 hook 全名。
     pub fn list_hooks() -> Vec<(String, Vec<String>)> {
-        lock(positions())
+        state()
+            .positions
             .iter()
             .map(|(position, hooks)| {
                 (
@@ -654,16 +781,46 @@ impl Hook {
 }
 
 /// 从所有位置摘掉指定模块路径的 hook，返回移除数量；空位置一并删除。
-fn remove_module_hooks(path: &Path) -> usize {
-    let mut positions = lock(positions());
+fn remove_module_hooks_from_state(state: &mut HookState, path: &Path) -> usize {
     let mut removed = 0;
-    positions.retain(|_, hooks| {
+    state.positions.retain(|_, hooks| {
         let before = hooks.len();
         hooks.retain(|hook| hook.path != path);
         removed += before - hooks.len();
         !hooks.is_empty()
     });
     removed
+}
+
+/// 校验并复制插件返回值。
+fn decode_hook_return(raw: HookReturnAbi) -> Result<HookOutput, String> {
+    let status = HookStatus::from_abi(raw.status).ok_or_else(|| {
+        format!(
+            "非法的状态值 {}（期望 0=Pass、1=Fail、2=Fatal）",
+            raw.status
+        )
+    })?;
+    if raw.data_len > MAX_RETURN_DATA_LEN {
+        return Err(format!(
+            "返回数据过长：{} 字节（上限 {MAX_RETURN_DATA_LEN} 字节）",
+            raw.data_len
+        ));
+    }
+    let data = if raw.data_len == 0 {
+        Vec::new()
+    } else {
+        if raw.data.is_null() {
+            return Err(format!("data_len = {} 但 data 为空指针", raw.data_len));
+        }
+        // SAFETY: 非空指针由插件保证在 hook 返回前指向 data_len 个可读字节；
+        // 这里立即复制为框架拥有的 Vec。插件可信边界见 README。
+        unsafe { std::slice::from_raw_parts(raw.data, raw.data_len) }.to_vec()
+    };
+    Ok(HookOutput {
+        status,
+        code: raw.code,
+        data,
+    })
 }
 
 #[cfg(test)]
@@ -732,7 +889,10 @@ mod tests {
             decl("auth.check", "check_a"),
         ];
 
-        assert_eq!(Hook::register_module(Path::new(path), "demo", &hooks), 2);
+        assert_eq!(
+            Hook::register_module(Path::new(path), "demo", &hooks),
+            Ok(2)
+        );
         assert_eq!(
             Hook::list_hooks(),
             vec![(
@@ -757,7 +917,10 @@ mod tests {
         ];
 
         // 加载时没有任何受支持位置 -> hook 表为空，但声明被保留。
-        assert_eq!(Hook::register_module(Path::new(path), "demo", &hooks), 0);
+        assert_eq!(
+            Hook::register_module(Path::new(path), "demo", &hooks),
+            Ok(0)
+        );
         assert!(Hook::list_hooks().is_empty());
 
         assert!(Hook::register("auth.check"));
@@ -794,7 +957,10 @@ mod tests {
             decl("auth.check", "check_a"),
             decl("request.filter", "check_b"),
         ];
-        assert_eq!(Hook::register_module(Path::new(path), "demo", &hooks), 2);
+        assert_eq!(
+            Hook::register_module(Path::new(path), "demo", &hooks),
+            Ok(2)
+        );
 
         assert!(Hook::unregister("auth.check"));
         assert_eq!(
@@ -823,7 +989,10 @@ mod tests {
             decl("auth.check", "check_a"),
             decl("request.filter", "check_b"),
         ];
-        assert_eq!(Hook::register_module(Path::new(path), "demo", &hooks), 1);
+        assert_eq!(
+            Hook::register_module(Path::new(path), "demo", &hooks),
+            Ok(1)
+        );
 
         assert_eq!(Hook::unload_hook(path), 1);
         assert!(Hook::list_hooks().is_empty());
@@ -843,7 +1012,7 @@ mod tests {
         let path = "unit-test-clear.so";
         assert_eq!(
             Hook::register_module(Path::new(path), "demo", &[decl("auth.check", "check_a")]),
-            1
+            Ok(1)
         );
 
         Hook::clear_supported_positions();
@@ -869,17 +1038,116 @@ mod tests {
         let path = "unit-test-replace.so";
         assert_eq!(
             Hook::register_module(Path::new(path), "demo", &[decl("auth.check", "check_a")]),
-            1
+            Ok(1)
         );
         assert_eq!(
             Hook::register_module(Path::new(path), "demo", &[decl("auth.check", "check_b")]),
-            1
+            Ok(1)
         );
         assert_eq!(
             Hook::list_hooks(),
             vec![("auth.check".to_string(), vec!["demo::check_b".to_string()])]
         );
         let _ = Hook::unload_hook(path);
+        Hook::clear_supported_positions();
+    }
+
+    #[test]
+    fn retroactive_attach_preserves_install_order() {
+        let _guard = serial();
+        Hook::clear_supported_positions();
+        let hooks = vec![decl("auth.check", "check")];
+
+        // 安装顺序：z 在前，a 在后；路径字典序相反。
+        assert_eq!(
+            Hook::register_module(Path::new("unit-test-order-z.so"), "module.z", &hooks),
+            Ok(0)
+        );
+        assert_eq!(
+            Hook::register_module(Path::new("unit-test-order-a.so"), "module.a", &hooks),
+            Ok(0)
+        );
+
+        assert!(Hook::register("auth.check"));
+        assert_eq!(
+            Hook::list_hooks(),
+            vec![(
+                "auth.check".to_string(),
+                vec!["module.z::check".to_string(), "module.a::check".to_string()]
+            )]
+        );
+
+        let _ = Hook::unload_hook("unit-test-order-z.so");
+        let _ = Hook::unload_hook("unit-test-order-a.so");
+        Hook::clear_supported_positions();
+    }
+
+    #[test]
+    fn concurrent_position_updates_keep_supported_and_hook_tables_consistent() {
+        use std::sync::{Arc, Barrier};
+
+        let _guard = serial();
+        Hook::clear_supported_positions();
+        let path = "unit-test-concurrent-position.so";
+        assert_eq!(
+            Hook::register_module(Path::new(path), "race.module", &[decl("race.pos", "check")]),
+            Ok(0)
+        );
+
+        let barrier = Arc::new(Barrier::new(3));
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let barrier = Arc::clone(&barrier);
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..2_000 {
+                    if i % 2 == 0 {
+                        Hook::register("race.pos");
+                    } else {
+                        Hook::unregister("race.pos");
+                    }
+                }
+            }));
+        }
+
+        barrier.wait();
+        for _ in 0..5_000 {
+            let state = state();
+            let supported = state.supported.iter().any(|p| p == "race.pos");
+            let has_hooks = state.positions.contains_key("race.pos");
+            assert_eq!(
+                supported, has_hooks,
+                "支持位置与 hook 表出现不一致：supported={supported}, has_hooks={has_hooks}"
+            );
+            if let Some(hooks) = state.positions.get("race.pos") {
+                assert!(!hooks.is_empty(), "hook 表不应包含空位置条目");
+            }
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        let _ = Hook::unload_hook(path);
+        Hook::clear_supported_positions();
+    }
+
+    #[test]
+    fn duplicate_module_id_is_rejected_across_paths() {
+        let _guard = serial();
+        Hook::clear_supported_positions();
+        let hooks = vec![decl("auth.check", "check")];
+
+        let first = Path::new("unit-test-id-first.so");
+        let second = Path::new("unit-test-id-second.so");
+        assert_eq!(Hook::register_module(first, "same.id", &hooks), Ok(0));
+        assert_eq!(
+            Hook::register_module(second, "same.id", &hooks),
+            Err(key("unit-test-id-first.so"))
+        );
+        // 同一路径重装允许覆盖。
+        assert_eq!(Hook::register_module(first, "same.id", &hooks), Ok(0));
+
+        let _ = Hook::unload_hook(first);
         Hook::clear_supported_positions();
     }
 
@@ -895,6 +1163,17 @@ mod tests {
     }
 
     #[test]
+    fn invoke_invalid_position_is_reported_before_not_registered() {
+        let _guard = serial();
+        Hook::clear_supported_positions();
+
+        assert_eq!(
+            Hook::invoke::<u8>("bad\0position", &mut 0),
+            HookResult::InvalidPosition("bad\0position".to_string())
+        );
+    }
+
+    #[test]
     fn invoke_bad_path_reports_load_failure() {
         let _guard = serial();
         Hook::clear_supported_positions();
@@ -903,7 +1182,7 @@ mod tests {
         let path = "/nonexistent/unit-test-missing-12345.so";
         assert_eq!(
             Hook::register_module(Path::new(path), "unit", &[decl("auth.check", "check")]),
-            1
+            Ok(1)
         );
         let result = Hook::invoke::<u8>("auth.check", &mut 0);
         assert!(matches!(result, HookResult::LoadFailed(_)));
@@ -920,5 +1199,62 @@ mod tests {
             UnloadResult::Unloaded(0)
         );
         assert_eq!(key(path), normalize(Path::new(path)));
+    }
+
+    #[test]
+    fn decode_hook_return_copies_valid_data_and_preserves_status() {
+        let payload = b"hello";
+        let raw = HookReturnAbi {
+            status: 1,
+            code: 42,
+            data: payload.as_ptr(),
+            data_len: payload.len(),
+        };
+        let output = decode_hook_return(raw).unwrap();
+        assert_eq!(output.status, HookStatus::Fail);
+        assert_eq!(output.code, 42);
+        assert_eq!(output.data, b"hello");
+
+        let empty = decode_hook_return(HookReturnAbi {
+            status: 0,
+            code: 0,
+            data: std::ptr::null(),
+            data_len: 0,
+        })
+        .unwrap();
+        assert_eq!(empty.status, HookStatus::Pass);
+        assert!(empty.data.is_empty());
+    }
+
+    #[test]
+    fn decode_hook_return_rejects_invalid_values() {
+        let payload = b"x";
+        assert!(
+            decode_hook_return(HookReturnAbi {
+                status: 9,
+                code: 0,
+                data: std::ptr::null(),
+                data_len: 0,
+            })
+            .is_err()
+        );
+        assert!(
+            decode_hook_return(HookReturnAbi {
+                status: 0,
+                code: 0,
+                data: std::ptr::null(),
+                data_len: 1,
+            })
+            .is_err()
+        );
+        assert!(
+            decode_hook_return(HookReturnAbi {
+                status: 0,
+                code: 0,
+                data: payload.as_ptr(),
+                data_len: MAX_RETURN_DATA_LEN + 1,
+            })
+            .is_err()
+        );
     }
 }

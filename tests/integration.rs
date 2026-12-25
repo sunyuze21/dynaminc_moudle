@@ -1,7 +1,7 @@
-//! 真实动态库端到端测试。
+//! 用真实动态库跑的端到端测试。
 //!
-//! 测试插件是独立 crate，首次测试时通过 `cargo build` 编译到
-//! `target/test-fixtures`，因此能真正覆盖宏、符号导出、位置注册、调用与卸载。
+//! 测试插件是单独的 crate，第一次测试时用 `cargo build` 编译到
+//! `target/test-fixtures`，所以宏、符号导出、位置注册、调用和卸载都是真跑一遍。
 
 use dynamic_module::Error;
 use dynamic_module::discover::{
@@ -9,7 +9,7 @@ use dynamic_module::discover::{
     install_module_with_policy, is_tainted, registered_modules, scan_dir, tainted_modules,
     uninstall_module, uninstall_module_blocking,
 };
-use dynamic_module::hook::{Hook, HookDecl, HookResult, UnloadResult};
+use dynamic_module::hook::{Hook, HookDecl, HookResult, HookStatus, UnloadResult};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -142,6 +142,13 @@ fn support_auth_check() {
     Hook::register("auth.check");
 }
 
+fn finished_report(result: HookResult) -> dynamic_module::hook::HookReport {
+    match result {
+        HookResult::Finished(report) => report,
+        other => panic!("expected Finished, got {other:?}"),
+    }
+}
+
 #[test]
 fn discovers_invokes_and_uninstalls_gpl_plugin() {
     require_fixture!("tests/fixtures/gpl-plugin/Cargo.toml");
@@ -191,22 +198,47 @@ fn discovers_invokes_and_uninstalls_gpl_plugin() {
         ]
     );
 
-    // 位置被正确传给插件：fixture 内位置不匹配会返回 9。
-    assert_eq!(Hook::invoke("auth.check", &mut 0u8), HookResult::Ok);
+    // 位置被正确传给插件：fixture 内位置不匹配会返回 Fatal。
+    let report = finished_report(Hook::invoke("auth.check", &mut 0u8));
     assert_eq!(
-        Hook::invoke("auth.check", &mut 4u8),
-        HookResult::Rejected {
-            hook: "fixture.gpl::check_a".to_string(),
-            code: 3
-        }
+        report.order,
+        vec![
+            "fixture.gpl::check_a".to_string(),
+            "fixture.gpl::check_b".to_string()
+        ]
     );
+    assert!(!report.has_failure());
+    let a = report.output("fixture.gpl::check_a").unwrap();
+    assert_eq!(a.status, HookStatus::Pass);
+    assert_eq!(a.code, 0);
+    assert_eq!(a.data, b"a-ok");
+    let b_data = report.data("fixture.gpl::check_b").unwrap();
+    assert_eq!(b_data, b"b-ok");
+    assert_eq!(report.fatal_hook, None);
+
+    // Fail 不短路：check_a 失败后 check_b 仍执行，最终交给调用方决定。
+    let report = finished_report(Hook::invoke("auth.check", &mut 4u8));
     assert_eq!(
-        Hook::invoke("request.filter", &mut 2u8),
-        HookResult::Rejected {
-            hook: "fixture.gpl::check_reject".to_string(),
-            code: 7
-        }
+        report.order,
+        vec![
+            "fixture.gpl::check_a".to_string(),
+            "fixture.gpl::check_b".to_string()
+        ]
     );
+    assert!(report.has_failure());
+    let a = report.output("fixture.gpl::check_a").unwrap();
+    assert_eq!(a.status, HookStatus::Fail);
+    assert_eq!(a.code, 3);
+    assert_eq!(a.data, b"a-fail");
+    let b = report.output("fixture.gpl::check_b").unwrap();
+    assert_eq!(b.status, HookStatus::Pass);
+    assert_eq!(b.data, b"b-ok");
+
+    let report = finished_report(Hook::invoke("request.filter", &mut 2u8));
+    let filter = report.output("fixture.gpl::check_reject").unwrap();
+    assert_eq!(filter.status, HookStatus::Fail);
+    assert_eq!(filter.code, 7);
+    assert_eq!(filter.data, b"filter-fail");
 
     assert_eq!(uninstall_module(plugin), 4);
     assert!(!registered_modules().iter().any(|m| m.path == module.path));
@@ -229,7 +261,7 @@ fn path_variants_resolve_to_the_same_module() {
 
     let parent = plugin.parent().unwrap();
     let dotted = parent.join(".").join(plugin.file_name().unwrap());
-    assert_eq!(Hook::invoke("auth.check", &mut 0u8), HookResult::Ok);
+    let _ = finished_report(Hook::invoke("auth.check", &mut 0u8));
 
     // 用带 `.` 的路径卸载，仍应命中同一个模块。
     assert_eq!(uninstall_module(&dotted), 2);
@@ -278,7 +310,15 @@ fn blocking_uninstall_waits_for_in_flight_call() {
         elapsed >= Duration::from_millis(100),
         "卸载未等待在途调用: {elapsed:?}"
     );
-    assert_eq!(worker.join().unwrap(), HookResult::Ok);
+    let report = finished_report(worker.join().unwrap());
+    assert_eq!(
+        report.output("fixture.gpl::check_slow").unwrap().status,
+        HookStatus::Pass
+    );
+    assert_eq!(
+        report.output("fixture.gpl::check_slow").unwrap().data,
+        b"slow-ok"
+    );
     assert!(matches!(
         Hook::invoke("auth.check", &mut 0u8),
         HookResult::NotRegistered(_)
@@ -305,7 +345,10 @@ fn proprietary_policy_taints_and_strict_rejects() {
         install_module_with_policy(plugin, LicensePolicy::Permissive).expect("permissive install");
     assert!(is_tainted());
     assert!(tainted_modules().contains(&installed.path));
-    assert_eq!(Hook::invoke("proprietary.check", &mut 0u8), HookResult::Ok);
+    let report = finished_report(Hook::invoke("proprietary.check", &mut 0u8));
+    let output = report.output("fixture.proprietary::hook_check").unwrap();
+    assert_eq!(output.status, HookStatus::Pass);
+    assert!(output.data.is_empty());
 
     uninstall_module(plugin);
     assert!(!is_tainted());
@@ -396,7 +439,9 @@ fn only_supported_positions_are_attached() {
         HookResult::NotRegistered(_)
     ));
     // 未挂载 check_reject，因此 data=2 不会触发拒绝。
-    assert_eq!(Hook::invoke("auth.check", &mut 2u8), HookResult::Ok);
+    let report = finished_report(Hook::invoke("auth.check", &mut 2u8));
+    assert!(!report.has_failure());
+    assert_eq!(report.order.len(), 2);
 
     assert_eq!(uninstall_module(plugin), 2);
     Hook::clear_supported_positions();
@@ -426,7 +471,7 @@ fn position_registration_and_module_unload_update_hook_table_at_any_time() {
             ]
         )]
     );
-    assert_eq!(Hook::invoke("auth.check", &mut 0u8), HookResult::Ok);
+    let _ = finished_report(Hook::invoke("auth.check", &mut 0u8));
 
     // 再注册一个位置：继续追溯挂载。
     assert!(Hook::register("request.filter"));
@@ -464,7 +509,7 @@ fn position_registration_and_module_unload_update_hook_table_at_any_time() {
 }
 
 #[test]
-fn same_position_runs_modules_in_registration_order() {
+fn same_position_runs_modules_in_registration_order_and_handles_all_statuses() {
     require_fixture!("tests/fixtures/gpl-plugin/Cargo.toml");
     require_fixture!("tests/fixtures/second-plugin/Cargo.toml");
     let _guard = serial();
@@ -488,25 +533,147 @@ fn same_position_runs_modules_in_registration_order() {
         )]
     );
 
-    assert_eq!(Hook::invoke("auth.check", &mut 0u8), HookResult::Ok);
+    let report = finished_report(Hook::invoke("auth.check", &mut 0u8));
+    assert_eq!(report.order.len(), 3);
+    assert!(!report.has_failure());
+
+    // 第一个模块 Fail 后，后续模块仍全部执行。
+    let report = finished_report(Hook::invoke("auth.check", &mut 4u8));
     assert_eq!(
-        Hook::invoke("auth.check", &mut 4u8),
-        HookResult::Rejected {
-            hook: "fixture.gpl::check_a".to_string(),
-            code: 3
-        }
+        report.order,
+        vec![
+            "fixture.gpl::check_a".to_string(),
+            "fixture.gpl::check_b".to_string(),
+            "fixture.second::check_second".to_string()
+        ]
     );
-    // 第一个模块通过后，第二个模块仍然会执行并拒绝。
     assert_eq!(
-        Hook::invoke("auth.check", &mut 5u8),
-        HookResult::Rejected {
-            hook: "fixture.second::check_second".to_string(),
-            code: 5
-        }
+        report.output("fixture.gpl::check_a").unwrap().status,
+        HookStatus::Fail
     );
+    assert_eq!(
+        report.output("fixture.gpl::check_b").unwrap().status,
+        HookStatus::Pass
+    );
+    assert_eq!(
+        report
+            .output("fixture.second::check_second")
+            .unwrap()
+            .status,
+        HookStatus::Pass
+    );
+
+    // 第一个模块通过后，第二个模块仍然会执行并返回 Fail。
+    let report = finished_report(Hook::invoke("auth.check", &mut 5u8));
+    assert_eq!(report.order.len(), 3);
+    let second_output = report.output("fixture.second::check_second").unwrap();
+    assert_eq!(second_output.status, HookStatus::Fail);
+    assert_eq!(second_output.code, 5);
+    assert_eq!(second_output.data, b"second-fail");
+
+    // Fatal 立即停止后续 hook，只返回已经执行过的结果。
+    let fatal = Hook::invoke("auth.check", &mut 6u8);
+    let report = match fatal {
+        HookResult::Fatal(report) => report,
+        other => panic!("expected Fatal, got {other:?}"),
+    };
+    assert_eq!(report.order, vec!["fixture.gpl::check_a".to_string()]);
+    assert_eq!(report.outputs.len(), 1);
+    assert_eq!(report.fatal_hook.as_deref(), Some("fixture.gpl::check_a"));
+    let output = report.output("fixture.gpl::check_a").unwrap();
+    assert_eq!(output.status, HookStatus::Fatal);
+    assert_eq!(output.code, 99);
+    assert_eq!(output.data, b"a-fatal");
+    assert!(!report.outputs.contains_key("fixture.gpl::check_b"));
+    assert!(!report.outputs.contains_key("fixture.second::check_second"));
+
+    // 第二个 hook 返回 Fatal：保留此前已执行 hook 的结果，并停止后续 hook。
+    let fatal = Hook::invoke("auth.check", &mut 7u8);
+    let report = match fatal {
+        HookResult::Fatal(report) => report,
+        other => panic!("expected Fatal, got {other:?}"),
+    };
+    assert_eq!(
+        report.order,
+        vec![
+            "fixture.gpl::check_a".to_string(),
+            "fixture.gpl::check_b".to_string()
+        ]
+    );
+    assert_eq!(report.fatal_hook.as_deref(), Some("fixture.gpl::check_b"));
+    assert_eq!(
+        report.output("fixture.gpl::check_a").unwrap().status,
+        HookStatus::Pass
+    );
+    let b = report.output("fixture.gpl::check_b").unwrap();
+    assert_eq!(b.status, HookStatus::Fatal);
+    assert_eq!(b.code, 77);
+    assert_eq!(b.data, b"b-fatal");
+    assert!(!report.outputs.contains_key("fixture.second::check_second"));
 
     assert_eq!(uninstall_module(first), 2);
     assert_eq!(uninstall_module(second), 1);
+    Hook::clear_supported_positions();
+}
+
+#[test]
+fn duplicate_module_id_across_paths_is_rejected() {
+    require_fixture!("tests/fixtures/gpl-plugin/Cargo.toml");
+    let _guard = serial();
+    clear_taint();
+    support_auth_check();
+
+    let source = gpl_plugin();
+    let dir = temp_dir("duplicate-id");
+    let copy = dir.join(lib_name("duplicate_copy"));
+    std::fs::copy(source, &copy).unwrap();
+    let canonical_copy = std::fs::canonicalize(&copy).unwrap();
+    let canonical_source = std::fs::canonicalize(source).unwrap();
+
+    install_module_with_policy(source, LicensePolicy::Permissive).expect("install first");
+    let error = install_module_with_policy(&copy, LicensePolicy::Permissive).unwrap_err();
+    match error {
+        Error::DuplicateModuleId { path, id, existing } => {
+            assert_eq!(path, canonical_copy);
+            assert_eq!(id, "fixture.gpl");
+            assert_eq!(existing, canonical_source);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // 卸载第一个模块后，id 被释放，另一个路径可以安装。
+    assert_eq!(uninstall_module(source), 2);
+    install_module_with_policy(&copy, LicensePolicy::Permissive).expect("install second path");
+    assert_eq!(uninstall_module(&copy), 2);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    Hook::clear_supported_positions();
+}
+
+#[test]
+fn installing_gpl_module_clears_stale_taint_at_same_path() {
+    require_fixture!("tests/fixtures/gpl-plugin/Cargo.toml");
+    require_fixture!("tests/fixtures/proprietary-plugin/Cargo.toml");
+    let _guard = serial();
+    clear_taint();
+    support_auth_check();
+
+    let dir = temp_dir("taint-reinstall");
+    let target = dir.join(lib_name("reinstalled"));
+    std::fs::copy(proprietary_plugin(), &target).unwrap();
+
+    install_module_with_policy(&target, LicensePolicy::Permissive).expect("install proprietary");
+    assert!(is_tainted());
+
+    // 同一路径替换为 GPL 模块并重装，应清除陈旧 taint。
+    std::fs::copy(gpl_plugin(), &target).unwrap();
+    let module =
+        install_module_with_policy(&target, LicensePolicy::Permissive).expect("install gpl");
+    assert!(module.meta.kernel_gpl_compatible);
+    assert!(!is_tainted());
+
+    uninstall_module(&target);
+    std::fs::remove_dir_all(&dir).unwrap();
     Hook::clear_supported_positions();
 }
 

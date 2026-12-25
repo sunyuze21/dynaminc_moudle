@@ -1,9 +1,9 @@
 [package]
 name = "dynamic_module"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
-description = "运行时加载动态库插件、校验 hook、管理模块元数据与许可证策略的 Rust 框架"
+description = "Rust 动态库插件加载框架，支持按位置调用 hook、模块元数据校验和许可证策略"
 license = "GPL-2.0-only"
 repository = "https://github.com/sunyuze21/dynaminc_moudle"
 readme = "README.md"

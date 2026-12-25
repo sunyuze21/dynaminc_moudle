@@ -1,19 +1,15 @@
-//! 插件（cdylib）用的模块元数据导出宏。
+//! 给插件（cdylib）用的模块元数据导出宏。
 //!
-//! 在**插件 crate** 中调用即可自动生成：
+//! 在插件 crate 里调用，自动生成 `moudles_id`、`moudles_author`、
+//! `moudles_version`、`moudles_license`，以及可选的 `moudles_description`。
+//! 生成的函数签名都是 `pub extern "C" fn() -> *const c_char`，返回静态的
+//! NUL 结尾字符串。
 //!
-//! - `moudles_id` / `moudles_author` / `moudles_version` / `moudles_license`
-//! - `moudles_description`（可选，供 [`crate::discover`] 读取，不参与“是否模块”的判定）
-//!
-//! 生成的是 `pub extern "C" fn() -> *const c_char`，返回静态、以 NUL 结尾的字符串。
-//!
-//! # 约束
-//!
-//! 值必须是字符串字面量，或能展开为字符串字面量的宏/表达式（如 `env!`、`concat!`）。
+//! 传入的值必须是字符串字面量，或者能展开成字面量的宏（比如 `env!`、`concat!`）。
 //!
 //! # 示例
 //!
-//! 字段顺序任意，一次导出全部（推荐）：
+//! 一次导出全部字段，顺序随意：
 //!
 //! ```ignore
 //! dynamic_module::module_info! {
@@ -36,7 +32,7 @@
 //! }
 //! ```
 //!
-//! 或按需单独导出某一项：
+//! 也可以单独导出某一项：
 //!
 //! ```ignore
 //! dynamic_module::module_id!("demo.plugin");
@@ -46,7 +42,7 @@
 //! dynamic_module::module_description!("demo plugin");
 //! ```
 //!
-//! 注意：同一个 crate 中只能导出一次同名符号；请勿混用 `module_info!` 与单项宏。
+//! 同一个 crate 里同名符号只能导出一次，`module_info!` 和单项宏不要混用。
 
 /// 生成 `moudles_id` 导出函数。
 #[macro_export]

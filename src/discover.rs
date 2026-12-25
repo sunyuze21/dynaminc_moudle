@@ -1,61 +1,31 @@
-//! 插件目录扫描、模块识别与自动注册（跨平台）。
+//! 插件扫描、模块识别和自动注册。
 //!
-//! # 模块识别（必需）
+//! 一个动态库要同时导出 `moudles_id`、`moudles_author`、`moudles_version`、
+//! `moudles_license` 才算模块，`moudles_description` 是可选的，没有时
+//! `description` 为空串。这些函数都返回静态的 NUL 结尾 C 字符串，Rust 插件可以
+//! 直接用 [`crate::module_info!`] 生成。
 //!
-//! 只有同时导出以下元数据符号的库才会被识别为「模块」，缺一即跳过：
+//! 模块还要导出 `get_all_hook`，返回以 NULL 结尾的字符串数组，每项是
+//! `"位置:函数名"`，比如 `{ "auth.check:check_a", NULL }`。函数名对应导出的
+//! C ABI 函数 `dynamic_module_hook_return_t fn(const char *position, void *data)`，
+//! 第一个参数是当前位置，第二个是宿主传入的数据。返回值用
+//! [`crate::hook::HookReturnAbi`] 表示，`status` 的 `0`/`1`/`2` 对应
+//! Pass / Fail / Fatal，另外带诊断码和字节数据。
 //!
-//! ```c
-//! const char *moudles_id(void);        // 模块 id（KernelSU 风格，全局唯一）
-//! const char *moudles_author(void);    // 作者
-//! const char *moudles_version(void);   // 版本
-//! const char *moudles_license(void);   // 许可证
-//! ```
+//! 宿主先通过 [`Hook::register`] 声明支持的位置，框架只挂两边都有的位置，全名是
+//! `<模块 id>::<函数名>`。同一位置按模块安装顺序调用，Pass 和 Fail 都会跑完，
+//! Fatal 立即停下。
 //!
-//! 可选描述（缺失不影响识别，`ModuleMeta::description` 为空）：
+//! 许可证沿用 Linux 内核 taint 的思路：不在内核白名单里的模块在
+//! [`LicensePolicy::Permissive`] 下照样安装，但会标成污染；在
+//! [`LicensePolicy::StrictGpl`] 下直接拒绝。用 [`is_tainted`] /
+//! [`tainted_modules`] 查看污染状态，[`clear_taint`] / [`clear_taint_for`] 清除。
 //!
-//! ```c
-//! const char *moudles_description(void);  // 描述
-//! ```
-//!
-//! Rust 插件可直接用 [`crate::module_info!`] 等宏生成这些导出函数。
-//! 所有字符串均返回静态、以 NULL 结尾的 C 字符串。
-//!
-//! # hook 约定
-//!
-//! 模块必须导出 `get_all_hook`，返回 NULL 结尾的字符串数组；每个元素是
-//! `"位置:函数名"`：
-//!
-//! ```c
-//! const char *const *get_all_hook(void);
-//! // { "auth.check:check_a", "request.filter:check_b", NULL }
-//! ```
-//!
-//! `函数名` 对应模块导出的 C ABI 符号：
-//!
-//! ```c
-//! int check_a(const char *position, void *data);  // 0=通过，非0=拒绝
-//! ```
-//!
-//! 第一个参数是当前运行到的位置（NUL 结尾字符串），第二个是宿主传入的数据。
-//! 宿主先通过 [`Hook::register`] 声明支持的位置；模块加载时框架
-//! 自动读取 `get_all_hook`，只挂载双方都认可的位置。注册的 hook 全名为
-//! `<模块 id>::<函数名>`，因此不同模块提供同名函数也不会冲突。
-//!
-//! 同一位置下的多个模块按注册顺序依次调用，全部返回 `0` 才算通过。
-//!
-//! # 许可证策略（类似 Linux 内核 taint）
-//!
-//! - 许可证不在内核 taint-free 白名单中的模块会被标记为 **污染（tainted）**，
-//!   但在 [`LicensePolicy::Permissive`] 下仍会安装；
-//! - [`LicensePolicy::StrictGpl`] 下非白名单模块会被**拒绝安装**；
-//! - 用 [`is_tainted`] / [`tainted_modules`] 查询污染状态，[`clear_taint`]
-//!   或 [`clear_taint_for`] 清除。
-//!
-//! 扫描时按平台自动筛选动态库：Linux `*.so` / macOS `*.dylib` / Windows `*.dll`。
-//! 符号链接会被跟随，并通过规范化路径去重。
+//! 扫描时会按平台识别动态库（Linux `*.so`、macOS `*.dylib`、Windows `*.dll`），
+//! 跟随符号链接，并按规范化路径去重。
 
 use crate::error::Error;
-use crate::hook::{Hook, HookDecl, HookFn, UnloadResult};
+use crate::hook::{Hook, HookDecl, HookFn, UnloadResult, lifecycle_guard};
 use crate::paths::normalize;
 use libloading::{Library, Symbol};
 use std::collections::{BTreeMap, BTreeSet};
@@ -81,12 +51,13 @@ const MAX_HOOKS: usize = 1024;
 /// 单个 hook 名称的最大长度。
 const MAX_HOOK_NAME_LEN: usize = 256;
 
-/// Linux 内核认可为 taint-free 的 `MODULE_LICENSE` 取值。
+/// Linux 内核认为 taint-free 的 `MODULE_LICENSE` 取值。
 ///
-/// 参考内核 `kernel/module/main.c` 的 `gpl_compatible[]`；匹配时忽略 ASCII 大小写。
+/// 照着内核 `kernel/module/main.c` 里的 `gpl_compatible[]` 抄的，匹配时不区分
+/// ASCII 大小写。
 ///
-/// 注意：这是**内核 taint 白名单**，不是 FSF 意义上的“GPL 兼容”。例如 MIT、BSD
-/// 在 FSF 口径下与 GPL 兼容，但不在本列表中，会被标记为污染。
+/// 注意这是内核的 taint 白名单，不是 FSF 定义的“GPL 兼容”。像 MIT、BSD 在 FSF
+/// 那边算兼容 GPL，但不在这个列表里，会被标成污染。
 const GPL_COMPATIBLE_LICENSES: &[&str] = &[
     "GPL",
     "GPL v2",
@@ -96,7 +67,7 @@ const GPL_COMPATIBLE_LICENSES: &[&str] = &[
     "Dual MPL/GPL",
 ];
 
-/// 清单函数签名：返回以 NULL 结尾的 C 字符串数组（数组以 NULL 结尾）。
+/// 清单函数签名：返回以 NULL 结尾的 C 字符串数组。
 type ManifestFn = unsafe extern "C" fn() -> *const *const c_char;
 /// 元数据函数签名：返回以 NULL 结尾的 C 字符串。
 type StrFn = unsafe extern "C" fn() -> *const c_char;
@@ -104,35 +75,35 @@ type StrFn = unsafe extern "C" fn() -> *const c_char;
 /// 模块元数据。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleMeta {
-    /// 模块 id（KernelSU 风格，全局唯一），用于给 hook 全名做命名空间。
+    /// 模块 id（KernelSU 风格，进程内唯一），用来拼接 hook 全名。
     pub id: String,
     pub author: String,
     pub version: String,
     pub license: String,
-    /// 可选描述；模块未导出 `moudles_description` 时为空字符串。
+    /// 可选的描述，模块没导出 `moudles_description` 时是空字符串。
     pub description: String,
-    /// 许可证是否在内核 taint-free 白名单中（见 [`is_kernel_gpl_compatible`]）。
+    /// 许可证是否在内核 taint-free 白名单里，见 [`is_kernel_gpl_compatible`]。
     pub kernel_gpl_compatible: bool,
 }
 
 /// 一个成功识别的模块。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredModule {
-    /// 规范化后的绝对路径（用于加载 / 卸载）。
+    /// 规范化后的绝对路径，加载和卸载都用它。
     pub path: PathBuf,
     pub meta: ModuleMeta,
-    /// 该模块通过 `get_all_hook` 上报的 hook 声明（保持上报顺序、已去重）。
+    /// 模块通过 `get_all_hook` 上报的 hook 声明，保持上报顺序，已经去重。
     pub hooks: Vec<HookDecl>,
 }
 
-/// 一个被跳过的文件/模块。
+/// 被跳过的文件或模块。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkippedModule {
     pub path: PathBuf,
     pub reason: String,
 }
 
-/// 一次目录扫描 + 自动注册的结果。
+/// 一次目录扫描和自动注册的结果。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ScanReport {
     pub registered: Vec<DiscoveredModule>,
@@ -140,23 +111,23 @@ pub struct ScanReport {
 }
 
 impl ScanReport {
-    /// 本次成功注册的 hook 总数。
+    /// 这次成功注册的 hook 总数。
     pub fn total_hooks(&self) -> usize {
         self.registered.iter().map(|m| m.hooks.len()).sum()
     }
 }
 
-/// 安装模块时使用的许可证策略。
+/// 安装模块时用的许可证策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LicensePolicy {
-    /// 非白名单模块仍然安装，但标记全局污染。
+    /// 非白名单模块也安装，但标记全局污染。
     #[default]
     Permissive,
-    /// 非白名单模块拒绝安装，不注册、不污染。
+    /// 非白名单模块拒绝安装，不注册也不污染。
     StrictGpl,
 }
 
-// ---- 全局策略：默认策略 + 污染标记 + 模块注册表 ----
+// 全局默认策略、污染标记和模块登记表。
 
 static STRICT_GPL: AtomicBool = AtomicBool::new(false);
 static TAINTED: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
@@ -183,17 +154,17 @@ fn modules_lock() -> MutexGuard<'static, BTreeMap<PathBuf, DiscoveredModule>> {
 }
 
 /// 修改进程级默认策略。只影响之后调用 [`install_module`] / [`auto_register_dir`]
-/// 的代码；需要显式控制时请使用带 `_with_policy` 的版本。
+/// 的代码；想每次都明确指定就用带 `_with_policy` 的版本。
 pub fn set_strict_gpl(enabled: bool) {
     STRICT_GPL.store(enabled, Ordering::SeqCst);
 }
 
-/// 当前进程级默认策略是否为严格模式。
+/// 当前进程级默认策略是不是严格模式。
 pub fn strict_gpl() -> bool {
     STRICT_GPL.load(Ordering::SeqCst)
 }
 
-/// 当前进程级默认策略。
+/// 当前的进程级默认策略。
 pub fn current_policy() -> LicensePolicy {
     if strict_gpl() {
         LicensePolicy::StrictGpl
@@ -202,32 +173,31 @@ pub fn current_policy() -> LicensePolicy {
     }
 }
 
-/// 是否已有非白名单模块被安装（全局污染标记，类似内核 `tainted`）。
+/// 有没有装过非白名单模块，也就是全局污染标记。
 pub fn is_tainted() -> bool {
     !tainted_lock().is_empty()
 }
 
-/// 已导致污染（非白名单）的模块路径列表。
+/// 造成污染的模块路径列表。
 pub fn tainted_modules() -> Vec<PathBuf> {
     tainted_lock().iter().cloned().collect()
 }
 
-/// 清除全部污染标记（主要用于测试或重新加载场景）。
+/// 清除全部污染标记。
 pub fn clear_taint() {
     tainted_lock().clear();
 }
 
-/// 清除单个模块的污染标记。返回是否实际移除。
+/// 清除单个模块的污染标记，返回有没有删掉东西。
 pub fn clear_taint_for(path: impl AsRef<Path>) -> bool {
     tainted_lock().remove(&normalize(path.as_ref()))
 }
 
-/// 按 Linux 内核口径判断许可证是否在内核 taint-free 白名单中。
+/// 按 Linux 内核的口径判断许可证是否在白名单里。
 ///
-/// 只认内核 `gpl_compatible[]` 中的取值（忽略 ASCII 大小写）：
+/// 只认内核 `gpl_compatible[]` 里的那几个值，匹配时忽略 ASCII 大小写：
 /// `GPL`、`GPL v2`、`GPL and additional rights`、`Dual BSD/GPL`、
-/// `Dual MIT/GPL`、`Dual MPL/GPL`。其余（如 `Proprietary`、`MIT`、`LGPL`）
-/// 都不在内核白名单中。
+/// `Dual MIT/GPL`、`Dual MPL/GPL`。像 `Proprietary`、`MIT`、`LGPL` 都不算。
 pub fn is_kernel_gpl_compatible(license: &str) -> bool {
     let license = license.trim();
     GPL_COMPATIBLE_LICENSES
@@ -235,19 +205,18 @@ pub fn is_kernel_gpl_compatible(license: &str) -> bool {
         .any(|known| known.eq_ignore_ascii_case(license))
 }
 
-// ---- 目录扫描 ----
+// 目录扫描
 
-/// 当前平台的动态库扩展名（不含点）：`so` / `dylib` / `dll`。
+/// 当前平台的动态库扩展名，不带点：`so` / `dylib` / `dll`。
 pub fn library_extension() -> &'static str {
     std::env::consts::DLL_EXTENSION
 }
 
-/// 判断某个文件是否是当前平台的动态库。
+/// 判断文件是不是当前平台的动态库。
 ///
-/// - Linux / macOS：`*.so` / `*.dylib`，也接受版本化库 `*.so.1`、`*.so.1.2.3`；
-/// - Windows：`*.dll`（大小写不敏感）。
-///
-/// 版本化判断要求 `.so.` 之后全部是数字，因此 `foo.so.txt` 不会被误判。
+/// Linux 和 macOS 接受 `*.so` / `*.dylib`，也接受带版本号的 `*.so.1`、
+/// `*.so.1.2.3`；Windows 接受 `*.dll`，不区分大小写。版本号部分必须全是数字，
+/// 所以 `foo.so.txt` 不会被当成动态库。
 pub fn is_library_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
@@ -277,17 +246,17 @@ pub fn is_library_file(path: &Path) -> bool {
     false
 }
 
-/// 扫描目录下当前平台的所有动态库，返回**规范化绝对路径**（已排序、已去重）。
+/// 扫描目录下当前平台的所有动态库，返回规范化后的绝对路径，已排序去重。
 ///
-/// 符号链接会被跟随；无法读取元数据的条目会被忽略（需要报告请使用
-/// [`scan_dir_detailed`]）。目录本身不可读时返回错误。
+/// 符号链接会跟着走，读不了元数据的条目直接忽略，想看跳过原因就用
+/// [`scan_dir_detailed`]。目录本身读不了会返回错误。
 pub fn scan_dir(dir: impl AsRef<Path>) -> std::io::Result<Vec<PathBuf>> {
     scan_dir_detailed(dir).map(|(libs, _)| libs)
 }
 
-/// 与 [`scan_dir`] 相同，但同时返回扫描阶段跳过的条目。
+/// 和 [`scan_dir`] 一样，只是顺手把扫描阶段跳过的条目也返回。
 ///
-/// 返回的路径已规范化；指向同一个文件的多个符号链接只会保留一份。
+/// 指向同一个文件的多个符号链接只会留一份。
 pub fn scan_dir_detailed(
     dir: impl AsRef<Path>,
 ) -> std::io::Result<(Vec<PathBuf>, Vec<SkippedModule>)> {
@@ -326,16 +295,15 @@ pub fn scan_dir_detailed(
     Ok((libs.into_iter().collect(), skipped))
 }
 
-// ---- 模块识别与安装 ----
+// 模块识别和安装
 
-/// 识别单个模块：加载库、读取必需元数据、读取并校验 `get_all_hook`。
+/// 识别单个模块：加载库，读取必需的元数据，再读取并校验 `get_all_hook`。
 ///
-/// 缺少 `moudles_id` / `moudles_author` / `moudles_version` / `moudles_license`
-/// 任一个都会返回 [`Error`]。本函数**不注册**、也不改变污染标记。
+/// 四个必需元数据符号少一个就返回 [`Error`]。这个函数不注册模块，也不动污染标记。
 pub fn discover_module(path: impl AsRef<Path>) -> Result<DiscoveredModule, Error> {
     let path = normalize(path.as_ref());
 
-    // SAFETY: 本函数只在 Library 存活期间读取元数据/清单并校验符号，随后自行 drop。
+    // SAFETY: 只在 Library 存活期间读元数据和清单、查符号，函数结束前就 drop。
     let lib = unsafe { Library::new(&path) }.map_err(|error| Error::LoadFailed {
         path: path.clone(),
         message: error.to_string(),
@@ -365,70 +333,85 @@ pub fn discover_module(path: impl AsRef<Path>) -> Result<DiscoveredModule, Error
     })
 }
 
-/// 只返回模块通过 `get_all_hook` 上报的 hook 声明。仍然要求元数据齐全。
+/// 只返回模块通过 `get_all_hook` 上报的 hook 声明，同样要求元数据齐全。
 pub fn discover_hooks(path: impl AsRef<Path>) -> Result<Vec<HookDecl>, Error> {
     discover_module(path).map(|module| module.hooks)
 }
 
-/// 判断某个库是否是可识别的有效模块（元数据齐全且 hook 合法）。
+/// 判断一个库是不是有效模块（元数据齐全，hook 也合法）。
 pub fn is_module(path: impl AsRef<Path>) -> bool {
     discover_module(path).is_ok()
 }
 
-/// 识别并安装单个模块，使用进程级默认策略。
+/// 识别并安装单个模块，用进程级默认策略。
 ///
-/// 等价于 [`install_module_with_policy`] + [`current_policy`]。
+/// 相当于 [`install_module_with_policy`] 加 [`current_policy`]。
 pub fn install_module(path: impl AsRef<Path>) -> Result<DiscoveredModule, Error> {
     install_module_with_policy(path, current_policy())
 }
 
-/// 识别并安装单个模块：应用许可证策略，并自动挂载宿主支持的位置。
+/// 识别并安装单个模块，应用许可证策略，并把模块挂到宿主支持的位置上。
 ///
-/// - 非白名单且 [`LicensePolicy::StrictGpl`] → 返回 [`Error::PolicyRejected`]，
-///   不注册、不污染；
-/// - 非白名单且 [`LicensePolicy::Permissive`] → 注册并标记污染；
-/// - 白名单 → 直接注册。
+/// 非白名单模块遇到 [`LicensePolicy::StrictGpl`] 会返回
+/// [`Error::PolicyRejected`]，不注册也不标污染；遇到
+/// [`LicensePolicy::Permissive`] 则正常注册并标成污染。白名单模块会清掉同一路径
+/// 之前留下的污染标记。模块 id 已经被别的路径占用时返回
+/// [`Error::DuplicateModuleId`]，同样什么状态都不改。
 ///
-/// 安装时框架调用模块的 `get_all_hook`，把宿主已通过
-/// [`Hook::register`](Hook::register) 声明支持的位置挂载到运行时；
-/// 未支持位置的声明也会保留，供之后注册时追溯挂载。
-/// 安装成功后模块会出现在 [`registered_modules`] 中。
+/// 安装时会调用模块的 `get_all_hook`。宿主已经用
+/// [`Hook::register`](Hook::register) 声明过的位置会立刻挂载，其余的声明先存着，
+/// 等之后注册对应位置时再补挂。装好之后模块会出现在 [`registered_modules`] 里。
 pub fn install_module_with_policy(
     path: impl AsRef<Path>,
     policy: LicensePolicy,
 ) -> Result<DiscoveredModule, Error> {
+    // 先加载插件、解析元数据，这一步不拿任何全局状态锁。
     let module = discover_module(path)?;
 
-    if !module.meta.kernel_gpl_compatible {
-        if policy == LicensePolicy::StrictGpl {
-            return Err(Error::PolicyRejected {
-                path: module.path,
-                license: module.meta.license,
-            });
-        }
-        // 类似 Linux 内核 taint：非白名单模块被安装 -> 全局污染。
-        tainted_lock().insert(module.path.clone());
+    // 用生命周期锁保证 hook 表、模块登记表和污染状态一起更新。
+    let _lifecycle = lifecycle_guard();
+
+    if !module.meta.kernel_gpl_compatible && policy == LicensePolicy::StrictGpl {
+        return Err(Error::PolicyRejected {
+            path: module.path,
+            license: module.meta.license,
+        });
     }
 
-    Hook::register_module(&module.path, &module.meta.id, &module.hooks);
+    Hook::register_module(&module.path, &module.meta.id, &module.hooks).map_err(|existing| {
+        Error::DuplicateModuleId {
+            path: module.path.clone(),
+            id: module.meta.id.clone(),
+            existing,
+        }
+    })?;
     modules_lock().insert(module.path.clone(), module.clone());
+
+    let mut tainted = tainted_lock();
+    if module.meta.kernel_gpl_compatible {
+        // 同一路径以前可能装过非白名单模块，这次是白名单的就清掉旧标记。
+        tainted.remove(&module.path);
+    } else {
+        // 和 Linux 内核的 taint 一样，装了非白名单模块就污染全局状态。
+        tainted.insert(module.path.clone());
+    }
+    drop(tainted);
+
     Ok(module)
 }
 
-/// 扫描目录、识别模块、按进程级默认策略自动注册。
+/// 扫描目录、识别模块，然后按进程级默认策略自动注册。
 ///
-/// 等价于 [`auto_register_dir_with_policy`] + [`current_policy`]。
+/// 相当于 [`auto_register_dir_with_policy`] 加 [`current_policy`]。
 pub fn auto_register_dir(dir: impl AsRef<Path>) -> std::io::Result<ScanReport> {
     auto_register_dir_with_policy(dir, current_policy())
 }
 
-/// 扫描目录、识别模块、按给定策略自动注册。
+/// 扫描目录、识别模块，然后按给定策略自动注册。
 ///
-/// - 目录本身不可读时返回 `Err`；
-/// - 单个库加载/元数据/hook/策略异常只记录到 [`ScanReport::skipped`]，
-///   不影响其它库；
-/// - hook 会自动按位置挂载，之后用 [`Hook::invoke`](Hook::invoke)
-///   按位置调用；模块路径用于安装 / 卸载与诊断。
+/// 目录本身读不了会返回 `Err`。单个库加载失败、元数据或 hook 有问题、被策略拒绝，
+/// 都只记到 [`ScanReport::skipped`] 里，不影响其他库。挂载好的 hook 之后可以用
+/// [`Hook::invoke`](Hook::invoke) 按位置调用，模块路径用于安装、卸载和诊断。
 pub fn auto_register_dir_with_policy(
     dir: impl AsRef<Path>,
     policy: LicensePolicy,
@@ -452,35 +435,44 @@ pub fn auto_register_dir_with_policy(
     })
 }
 
-/// 当前已安装模块（按规范化路径排序）。
+/// 当前已安装的模块，按规范化路径排序。
 pub fn registered_modules() -> Vec<DiscoveredModule> {
     modules_lock().values().cloned().collect()
 }
 
-/// 软卸载一个已安装模块：移除 hook、模块声明、登记表项和污染标记，不等待在途调用。
+/// 软卸载一个已安装的模块：清掉 hook、模块声明、登记表项和污染标记，不等在途调用。
 ///
-/// 返回被移除的 hook 数量。需要等待在途调用请使用
-/// [`uninstall_module_blocking`]。
+/// 返回移除的 hook 数。需要等在途调用结束就用 [`uninstall_module_blocking`]。
 pub fn uninstall_module(path: impl AsRef<Path>) -> usize {
     let key = normalize(path.as_ref());
-    let removed = Hook::unload_hook(&key);
-    modules_lock().remove(&key);
-    tainted_lock().remove(&key);
-    removed
+    let token = {
+        let _lifecycle = lifecycle_guard();
+        let token = Hook::logical_unload_locked(&key);
+        modules_lock().remove(&key);
+        tainted_lock().remove(&key);
+        token
+    };
+    token.finish_soft()
 }
 
-/// 硬卸载一个已安装模块：先逻辑卸载，再等待在途调用结束。
+/// 硬卸载一个已安装的模块：先逻辑卸载，再等在途调用结束。
+///
+/// hook 表、模块登记表和污染标记在锁里一次清完，等在途调用和物理卸载放在锁外做。
 pub fn uninstall_module_blocking(path: impl AsRef<Path>, timeout_ms: u64) -> UnloadResult {
     let key = normalize(path.as_ref());
-    let result = Hook::unload_hook_blocking(&key, timeout_ms);
-    modules_lock().remove(&key);
-    tainted_lock().remove(&key);
-    result
+    let token = {
+        let _lifecycle = lifecycle_guard();
+        let token = Hook::logical_unload_locked(&key);
+        modules_lock().remove(&key);
+        tainted_lock().remove(&key);
+        token
+    };
+    token.wait(timeout_ms)
 }
 
-// ---- 内部解析 ----
+// 内部解析
 
-/// 读取一个返回 C 字符串的元数据符号，要求存在且非空。
+/// 读取元数据符号返回的 C 字符串，要求符号存在且内容非空。
 fn read_cstr_meta(lib: &Library, path: &Path, symbol: &'static str) -> Result<String, Error> {
     // SAFETY: 仅查询符号地址；调用约定为 extern "C" 返回 *const c_char。
     let f: Symbol<StrFn> =
