@@ -538,4 +538,4 @@ cargo package --allow-dirty --no-verify
 
 ## 许可证
 
-GPL-2.0-only，见 [LICENSE](LICENSE)。
+Apache-2.0，见 [LICENSE](LICENSE)。

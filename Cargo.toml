@@ -1,10 +1,10 @@
 [package]
 name = "dynamic_module"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.85"
 description = "Rust 动态库插件加载框架，支持按位置调用 hook、模块元数据校验和许可证策略"
-license = "GPL-2.0-only"
+license = "Apache-2.0"
 repository = "https://github.com/sunyuze21/dynaminc_moudle"
 readme = "README.md"
 keywords = ["plugin", "dynamic-loading", "ffi", "extension"]
