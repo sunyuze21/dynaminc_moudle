@@ -2,11 +2,6 @@
 
 一个用 Rust 写的动态插件模块加载框架。程序运行时可以扫描目录、加载动态库作为插件，把插件里的 hook 挂到宿主预先定义好的“位置”上调用，同时处理模块元数据、许可证检查和卸载。
 
-> 当前是 0.3.0 的新 ABI，不兼容 0.2.x 的 `int (*hook)(...)` 返回约定。
-> 仓库目录还叫 `dynaminc_moudle`，包名是 `dynamic_module`。插件元数据符号沿用
-> `moudles_*` 拼写（`moudles_id` / `moudles_author` / `moudles_version` /
-> `moudles_license` / `moudles_description`）。模块通过 `get_all_hook` 上报
-> 「位置:函数」清单。
 
 ## 功能
 
